@@ -1,340 +1,246 @@
 {
   "type": "Feature",
   "stac_version": "1.0.0",
-  "id": "S2B_T30VUJ_20251230T114408_L2A",
-  "properties": {
-    "created": "2025-12-30T16:17:43.005Z",
-    "platform": "sentinel-2b",
-    "constellation": "sentinel-2",
-    "instruments": [
-      "msi"
-    ],
-    "eo:cloud_cover": 5.286472,
-    "proj:epsg": 32630,
-    "proj:centroid": {
-      "lat": 57.22503,
-      "lon": -5.40353
-    },
-    "mgrs:utm_zone": 30,
-    "mgrs:latitude_band": "V",
-    "mgrs:grid_square": "UJ",
-    "grid:code": "MGRS-30VUJ",
-    "view:azimuth": 179.57256076294286,
-    "view:incidence_angle": 2.7515199766352647,
-    "view:sun_azimuth": 170.97618609724,
-    "view:sun_elevation": 9.2294190085222,
-    "s2:tile_id": "S2B_OPER_MSI_L2A_TL_2BPS_20251230T152151_A046052_T30VUJ_N05.11",
-    "s2:degraded_msi_data_percentage": 0.0061,
-    "s2:nodata_pixel_percentage": 0,
-    "s2:saturated_defective_pixel_percentage": 0,
-    "s2:cloud_shadow_percentage": 0,
-    "s2:vegetation_percentage": 3.449544,
-    "s2:not_vegetated_percentage": 36.705866,
-    "s2:water_percentage": 18.775415,
-    "s2:unclassified_percentage": 0.126828,
-    "s2:medium_proba_clouds_percentage": 0.714208,
-    "s2:high_proba_clouds_percentage": 0.830186,
-    "s2:thin_cirrus_percentage": 3.742078,
-    "s2:snow_ice_percentage": 0.724264,
-    "s2:product_type": "S2MSI2A",
-    "s2:processing_baseline": "05.11",
-    "s2:product_uri": "S2B_MSIL2A_20251230T114409_N0511_R123_T30VUJ_20251230T152151.SAFE",
-    "s2:generation_time": "2025-12-30T15:21:51.000000Z",
-    "s2:datatake_id": "GS2B_20251230T114409_046052_N05.11",
-    "s2:datatake_type": "INS-NOBS",
-    "s2:datastrip_id": "S2B_OPER_MSI_L2A_DS_2BPS_20251230T152151_S20251230T114408_N05.11",
-    "s2:reflectance_conversion_factor": 1.03399258169617,
-    "datetime": "2025-12-30T11:45:26.689000Z",
-    "earthsearch:payload_id": "roda-sentinel-2-c1-l2a/workflow-sentinel-2-c1-l2a-to-stac/4744c42865139c6dd7a3fe9c86f685a4",
-    "storage:platform": "AWS",
-    "storage:region": "us-west-2",
-    "storage:requester_pays": false,
-    "processing:software": {
-      "sentinel-2-c1-l2a-to-stac": "v2025.06.17"
-    },
-    "updated": "2025-12-30T16:17:43.005Z"
-  },
+  "stac_extensions": [
+    "https://stac-extensions.github.io/eo/v2.0.0/schema.json",
+    "https://stac-extensions.github.io/projection/v2.0.0/schema.json"
+  ],
+  "id": "neodc.sentinel_ard.data.sentinel_2.2025.06.19.S2C_20250619_latn518lonw0008_T30UXC_ORB137_20250619130908_utm30n_osgb",
+  "collection": "sentinel2_ard",
   "geometry": {
     "type": "Polygon",
     "coordinates": [
       [
         [
-          -6.356152531866712,
-          57.69779652868513
+          -1.532116,
+          52.341355
         ],
         [
-          -6.267884292897406,
-          56.71310794433864
+          0.077758,
+          52.310367
         ],
         [
-          -4.4749224260975495,
-          56.74723636849269
+          0.011254,
+          51.324523
         ],
         [
-          -4.514833005856417,
-          57.73323168856157
+          -1.563879,
+          51.354439
         ],
         [
-          -6.356152531866712,
-          57.69779652868513
+          -1.532116,
+          52.341355
         ]
       ]
     ]
   },
-  "links": [],
+  "bbox": [
+    -1.563879,
+    51.324523,
+    0.077758,
+    52.341355
+  ],
+  "properties": {
+    "datetime": "2025-06-19T11:06:41Z",
+    "created": "2025-06-23T14:35:51.838499Z",
+    "updated": "2025-06-23T14:35:51.838499Z",
+    "start_datetime": "2025-06-19T11:06:41Z",
+    "end_datetime": "2025-06-19T11:06:41Z",
+    "proj:code": "EPSG:27700",
+    "NSSDC Identifier": "2024-157A",
+    "Instrument Family Name": "Multi-Spectral Instrument",
+    "Platform Number": "2C",
+    "Datatake Type": "INS-NOBS",
+    "Ground Tracking Direction": "descending",
+    "proj:shape": [
+      11128,
+      11129
+    ],
+    "proj:transform": [
+      10.0,
+      0.0,
+      430460.0,
+      0.0,
+      -10.0,
+      271580.0,
+      0.0,
+      0.0,
+      1.0
+    ],
+    "Product Type": "S2MSI1C",
+    "Instrument Family Name Abbreviation": [
+      "msi"
+    ],
+    "eo:cloud_cover": 0.012840037027,
+    "Start Orbit Number": 4111,
+    "Start Relative Orbit Number": 137
+  },
+  "links": [
+    {
+      "rel": "self",
+      "type": "application/geo+json",
+      "href": "https://eodatahub.org.uk/api/catalogue/stac/catalogs/public/catalogs/ceda-stac-catalogue/collections/sentinel2_ard/items/neodc.sentinel_ard.data.sentinel_2.2025.06.19.S2C_20250619_latn518lonw0008_T30UXC_ORB137_20250619130908_utm30n_osgb"
+    },
+    {
+      "rel": "parent",
+      "type": "application/json",
+      "href": "https://eodatahub.org.uk/api/catalogue/stac/catalogs/public/catalogs/ceda-stac-catalogue/collections/sentinel2_ard"
+    },
+    {
+      "rel": "collection",
+      "type": "application/json",
+      "href": "https://eodatahub.org.uk/api/catalogue/stac/catalogs/public/catalogs/ceda-stac-catalogue/collections/sentinel2_ard"
+    },
+    {
+      "rel": "root",
+      "type": "application/json",
+      "href": "https://eodatahub.org.uk/api/catalogue/stac/"
+    }
+  ],
   "assets": {
-    "red": {
-      "href": "https://e84-earth-search-sentinel-data.s3.us-west-2.amazonaws.com/sentinel-2-c1-l2a/30/V/UJ/2025/12/S2B_T30VUJ_20251230T114408_L2A/B04.tif",
-      "type": "image/tiff; application=geotiff; profile=cloud-optimized",
-      "title": "Red - 10m",
-      "eo:bands": [
-        {
-          "name": "B04",
-          "common_name": "red",
-          "center_wavelength": 0.665,
-          "full_width_half_max": 0.038
-        }
-      ],
-      "gsd": 10,
-      "proj:shape": [
-        10980,
-        10980
-      ],
-      "proj:transform": [
-        10,
-        0,
-        300000,
-        0,
-        -10,
-        6400020
-      ],
-      "raster:bands": [
-        {
-          "nodata": 0,
-          "data_type": "uint16",
-          "spatial_resolution": 10,
-          "scale": 0.0001,
-          "offset": -0.1
-        }
-      ],
-      "file:checksum": "1220e0802bc9a5f126dd7dccacfa48c39c0c8bbede0c9489de06660d10b0cf71bc8c",
-      "file:size": 218901304,
+    "cloud": {
+      "href": "https://dap.ceda.ac.uk/neodc/sentinel_ard/data/sentinel_2/2025/06/19/S2C_20250619_latn518lonw0008_T30UXC_ORB137_20250619130908_utm30n_osgb_clouds.tif",
+      "type": "image/tiff; application=geotiff",
       "roles": [
-        "data",
-        "reflectance"
-      ]
+        "data"
+      ],
+      "size": 836599,
+      "location": "on_disk"
     },
-    "green": {
-      "href": "https://e84-earth-search-sentinel-data.s3.us-west-2.amazonaws.com/sentinel-2-c1-l2a/30/V/UJ/2025/12/S2B_T30VUJ_20251230T114408_L2A/B03.tif",
-      "type": "image/tiff; application=geotiff; profile=cloud-optimized",
-      "title": "Green - 10m",
-      "eo:bands": [
-        {
-          "name": "B03",
-          "common_name": "green",
-          "center_wavelength": 0.56,
-          "full_width_half_max": 0.045
-        }
-      ],
-      "gsd": 10,
-      "proj:shape": [
-        10980,
-        10980
-      ],
-      "proj:transform": [
-        10,
-        0,
-        300000,
-        0,
-        -10,
-        6400020
-      ],
-      "raster:bands": [
-        {
-          "nodata": 0,
-          "data_type": "uint16",
-          "spatial_resolution": 10,
-          "scale": 0.0001,
-          "offset": -0.1
-        }
-      ],
-      "file:checksum": "12202ea77e82defa865cca27d715ced3dacc09be159b55b0d3a2147ae1be5ffcbc67",
-      "file:size": 216664093,
+    "cloud_probability": {
+      "href": "https://dap.ceda.ac.uk/neodc/sentinel_ard/data/sentinel_2/2025/06/19/S2C_20250619_latn518lonw0008_T30UXC_ORB137_20250619130908_utm30n_osgb_clouds_prob.tif",
+      "type": "image/tiff; application=geotiff",
       "roles": [
-        "data",
-        "reflectance"
-      ]
+        "data"
+      ],
+      "size": 66004130,
+      "location": "on_disk"
     },
-    "blue": {
-      "href": "https://e84-earth-search-sentinel-data.s3.us-west-2.amazonaws.com/sentinel-2-c1-l2a/30/V/UJ/2025/12/S2B_T30VUJ_20251230T114408_L2A/B02.tif",
-      "type": "image/tiff; application=geotiff; profile=cloud-optimized",
-      "title": "Blue - 10m",
-      "eo:bands": [
-        {
-          "name": "B02",
-          "common_name": "blue",
-          "center_wavelength": 0.49,
-          "full_width_half_max": 0.098
-        }
-      ],
-      "gsd": 10,
-      "proj:shape": [
-        10980,
-        10980
-      ],
-      "proj:transform": [
-        10,
-        0,
-        300000,
-        0,
-        -10,
-        6400020
-      ],
-      "raster:bands": [
-        {
-          "nodata": 0,
-          "data_type": "uint16",
-          "spatial_resolution": 10,
-          "scale": 0.0001,
-          "offset": -0.1
-        }
-      ],
-      "file:checksum": "1220bb8bcf719eb883a147b8f1856f7bb726487fffafe4380ec9eb6ee1dec06938c7",
-      "file:size": 216926667,
+    "metadata": {
+      "href": "https://dap.ceda.ac.uk/neodc/sentinel_ard/data/sentinel_2/2025/06/19/S2C_20250619_latn518lonw0008_T30UXC_ORB137_20250619130908_utm30n_osgb_vmsk_sharp_rad_srefdem_stdsref_meta.xml",
+      "type": "application/xml",
       "roles": [
-        "data",
-        "reflectance"
-      ]
-    },
-    "visual": {
-      "href": "https://e84-earth-search-sentinel-data.s3.us-west-2.amazonaws.com/sentinel-2-c1-l2a/30/V/UJ/2025/12/S2B_T30VUJ_20251230T114408_L2A/TCI.tif",
-      "type": "image/tiff; application=geotiff; profile=cloud-optimized",
-      "title": "True color image",
-      "eo:bands": [
-        {
-          "name": "B04",
-          "common_name": "red",
-          "center_wavelength": 0.665,
-          "full_width_half_max": 0.038
-        },
-        {
-          "name": "B03",
-          "common_name": "green",
-          "center_wavelength": 0.56,
-          "full_width_half_max": 0.045
-        },
-        {
-          "name": "B02",
-          "common_name": "blue",
-          "center_wavelength": 0.49,
-          "full_width_half_max": 0.098
-        }
+        "metadata"
       ],
-      "raster:bands": [
-        {
-          "nodata": 0,
-          "data_type": "uint8",
-          "spatial_resolution": 10
-        },
-        {
-          "nodata": 0,
-          "data_type": "uint8",
-          "spatial_resolution": 10
-        },
-        {
-          "nodata": 0,
-          "data_type": "uint8",
-          "spatial_resolution": 10
-        }
-      ],
-      "gsd": 10,
-      "proj:shape": [
-        10980,
-        10980
-      ],
-      "proj:transform": [
-        10,
-        0,
-        300000,
-        0,
-        -10,
-        6400020
-      ],
-      "file:checksum": "122033c10640713ae39438c7d4b6a86743533527b1f7c409cc40ecd59a3bf0d988e8",
-      "file:size": 328016511,
-      "roles": [
-        "visual"
-      ]
-    },
-    "nir": {
-      "href": "https://e84-earth-search-sentinel-data.s3.us-west-2.amazonaws.com/sentinel-2-c1-l2a/30/V/UJ/2025/12/S2B_T30VUJ_20251230T114408_L2A/B08.tif",
-      "type": "image/tiff; application=geotiff; profile=cloud-optimized",
-      "title": "NIR 1 - 10m",
-      "eo:bands": [
-        {
-          "name": "B08",
-          "common_name": "nir",
-          "center_wavelength": 0.842,
-          "full_width_half_max": 0.145
-        }
-      ],
-      "gsd": 10,
-      "proj:shape": [
-        10980,
-        10980
-      ],
-      "proj:transform": [
-        10,
-        0,
-        300000,
-        0,
-        -10,
-        6400020
-      ],
-      "raster:bands": [
-        {
-          "nodata": 0,
-          "data_type": "uint16",
-          "spatial_resolution": 10,
-          "scale": 0.0001,
-          "offset": -0.1
-        }
-      ],
-      "file:checksum": "12208a3ca74dbe4b0f953a433e62f38460da1cae25abace0d96b99d5b152d31512a5",
-      "file:size": 238893234,
-      "roles": [
-        "data",
-        "reflectance"
-      ]
+      "size": 18470,
+      "location": "on_disk"
     },
     "thumbnail": {
-      "href": "https://e84-earth-search-sentinel-data.s3.us-west-2.amazonaws.com/sentinel-2-c1-l2a/30/V/UJ/2025/12/S2B_T30VUJ_20251230T114408_L2A/L2A_PVI.jpg",
+      "href": "https://dap.ceda.ac.uk/neodc/sentinel_ard/data/sentinel_2/2025/06/19/S2C_20250619_latn518lonw0008_T30UXC_ORB137_20250619130908_utm30n_osgb_vmsk_sharp_rad_srefdem_stdsref_thumbnail.jpg",
       "type": "image/jpeg",
-      "title": "Thumbnail of preview image",
-      "file:checksum": "1220161cf1ea982f348ec61fff45dc20fc5d008b5d1abab60f336af95a369a55d05f",
-      "file:size": 40689,
       "roles": [
         "thumbnail"
-      ]
+      ],
+      "size": 104652,
+      "location": "on_disk"
+    },
+    "topographic_shadow": {
+      "href": "https://dap.ceda.ac.uk/neodc/sentinel_ard/data/sentinel_2/2025/06/19/S2C_20250619_latn518lonw0008_T30UXC_ORB137_20250619130908_utm30n_osgb_toposhad.tif",
+      "type": "image/tiff; application=geotiff",
+      "roles": [
+        "data"
+      ],
+      "size": 214796,
+      "location": "on_disk"
+    },
+    "cog": {
+      "href": "https://dap.ceda.ac.uk/neodc/sentinel_ard/data/sentinel_2/2025/06/19/S2C_20250619_latn518lonw0008_T30UXC_ORB137_20250619130908_utm30n_osgb_vmsk_sharp_rad_srefdem_stdsref.tif",
+      "type": "image/tiff; application=geotiff",
+      "roles": [
+        "data"
+      ],
+      "size": 1939203234,
+      "eo:bands": [
+        {
+          "eo: full_width_half_max": 0.07,
+          "name": "B02",
+          "eo:central_wavelength": 492.1,
+          "description": "Blue",
+          "eo:common_name": "blue"
+        },
+        {
+          "eo: full_width_half_max": 0.04,
+          "name": "B03",
+          "eo:central_wavelength": 559,
+          "description": "Green",
+          "eo:common_name": "green"
+        },
+        {
+          "eo: full_width_half_max": 0.03,
+          "name": "B04",
+          "eo:central_wavelength": 665,
+          "description": "Red",
+          "eo:common_name": "red"
+        },
+        {
+          "eo: full_width_half_max": 0.02,
+          "name": "B05",
+          "eo:central_wavelength": 703.8,
+          "description": "Visible and Near Infrared",
+          "eo:common_name": "rededge"
+        },
+        {
+          "eo: full_width_half_max": 0.02,
+          "name": "B06",
+          "eo:central_wavelength": 739.1,
+          "description": "Visible and Near Infrared",
+          "eo:common_name": "rededge"
+        },
+        {
+          "eo: full_width_half_max": 0.02,
+          "name": "B07",
+          "eo:central_wavelength": 779.7,
+          "description": "Visible and Near Infrared",
+          "eo:common_name": "rededge"
+        },
+        {
+          "eo: full_width_half_max": 0.11,
+          "name": "B08",
+          "eo:central_wavelength": 833,
+          "description": "Visible and Near Infrared",
+          "eo:common_name": "nir"
+        },
+        {
+          "eo: full_width_half_max": 0.02,
+          "name": "B08a",
+          "eo:central_wavelength": 864,
+          "description": "Visible and Near Infrared",
+          "eo:common_name": "nir08"
+        },
+        {
+          "eo: full_width_half_max": 0.09,
+          "name": "B11",
+          "eo:central_wavelength": 1610.4,
+          "description": "Short Wave Infrared",
+          "eo:common_name": "swir16"
+        },
+        {
+          "eo: full_width_half_max": 0.19,
+          "name": "B12",
+          "eo:central_wavelength": 2185.7,
+          "description": "Short Wave Infrared",
+          "eo:common_name": "swir22"
+        }
+      ],
+      "location": "on_disk"
+    },
+    "valid_pixels": {
+      "href": "https://dap.ceda.ac.uk/neodc/sentinel_ard/data/sentinel_2/2025/06/19/S2C_20250619_latn518lonw0008_T30UXC_ORB137_20250619130908_utm30n_osgb_valid.tif",
+      "type": "image/tiff; application=geotiff",
+      "roles": [
+        "data"
+      ],
+      "size": 308640,
+      "location": "on_disk"
+    },
+    "saturated_pixels": {
+      "href": "https://dap.ceda.ac.uk/neodc/sentinel_ard/data/sentinel_2/2025/06/19/S2C_20250619_latn518lonw0008_T30UXC_ORB137_20250619130908_utm30n_osgb_sat.tif",
+      "type": "image/tiff; application=geotiff",
+      "roles": [
+        "data"
+      ],
+      "size": 1774631,
+      "location": "on_disk"
     }
-  },
-  "bbox": [
-    -6.356153,
-    56.713108,
-    -4.474922,
-    57.733232
-  ],
-  "stac_extensions": [
-    "https://stac-extensions.github.io/eo/v1.1.0/schema.json",
-    "https://stac-extensions.github.io/file/v2.1.0/schema.json",
-    "https://stac-extensions.github.io/grid/v1.1.0/schema.json",
-    "https://stac-extensions.github.io/mgrs/v1.0.0/schema.json",
-    "https://stac-extensions.github.io/processing/v1.1.0/schema.json",
-    "https://stac-extensions.github.io/projection/v1.1.0/schema.json",
-    "https://stac-extensions.github.io/raster/v1.1.0/schema.json",
-    "https://stac-extensions.github.io/sentinel-2/v1.0.0/schema.json",
-    "https://stac-extensions.github.io/storage/v1.0.0/schema.json",
-    "https://stac-extensions.github.io/view/v1.0.0/schema.json"
-  ],
-  "collection": "sentinel-2-c1-l2a"
+  }
 }

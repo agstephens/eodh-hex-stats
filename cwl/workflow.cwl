@@ -9,19 +9,41 @@ schemas:
 $graph:
   # The Workflow's id is the workflow ID on the Hub.
   - class: Workflow
-    id: eodh-workflow-starter-ndvi
-    label: NDVI (EODH workflow starter example)
-    doc: Computes NDVI from a STAC item's red and nir bands and writes a COG with renderable STAC.
+    id: hex-stats
+    label: Hexagon statistics from Sentinel-2 ARD
+    doc: >-
+      Per-hexagon statistics (mean, std, min, max, median) of Sentinel-2 ARD bands B02, B03, B04, B08 and NDVI
+      for a hexagon grid. Searches the EODH sentinel2_ard collection between the start and end dates, picks the
+      pass with the least cloud over the hexagons, and fills cloudy hexagons from passes up to 30 days away.
+      Writes a GeoParquet table (one row per hexagon, with the source date and a quality flag), run metadata,
+      and a mean-NDVI map.
     requirements:
       # The runner sizes the job's pods from the largest ResourceRequirement in the file.
       - class: ResourceRequirement
         coresMax: 2
-        ramMax: 2048
+        ramMax: 4096
     inputs:
-      stac_item:
-        label: STAC item
-        doc: The STAC item to compute NDVI from. It needs assets with red and nir bands.
-        type: Directory
+      hex_url:
+        label: Hexagon grid URL
+        doc: >-
+          HTTPS URL of the hexagon grid: a GeoPackage, GeoParquet or GeoJSON file in any CRS,
+          for example a file under your workspace's public/ folder.
+        type: string
+      start_date:
+        label: Start date
+        doc: First date to search, YYYY-MM-DD.
+        type: string
+        default: "2025-05-01"
+      end_date:
+        label: End date
+        doc: Last date to search, YYYY-MM-DD.
+        type: string
+        default: "2025-08-31"
+      hex_id_col:
+        label: Hexagon id column
+        doc: Column in the grid that holds a unique id for each hexagon.
+        type: string
+        default: identifier
     outputs:
       - id: results
         type: Directory
@@ -31,26 +53,45 @@ $graph:
       main:
         run: "#main-tool"
         in:
-          stac_item_dir: stac_item
+          hex_url: hex_url
+          start_date: start_date
+          end_date: end_date
+          hex_id_col: hex_id_col
         out: [results]
 
   - class: CommandLineTool
     id: main-tool
     requirements:
       - class: ResourceRequirement
-        coresMax: 1
-        ramMax: 512
+        coresMax: 2
+        ramMax: 4096
+      - class: NetworkAccess
+        networkAccess: true
     hints:
       DockerRequirement:
-        dockerPull: ghcr.io/geodowd/eodh-workflow-starter:0.1.0
+        dockerPull: ghcr.io/agstephens/eodh-hex-stats:0.1.0
     baseCommand: ["python3", "/app/main.py"]
     inputs:
-      stac_item_dir:
-        type: Directory
+      hex_url:
+        type: string
         inputBinding:
-          prefix: --stac_item_dir=
+          prefix: --hex_url=
           separate: false
-          valueFrom: $(self.path)
+      start_date:
+        type: string?
+        inputBinding:
+          prefix: --start_date=
+          separate: false
+      end_date:
+        type: string?
+        inputBinding:
+          prefix: --end_date=
+          separate: false
+      hex_id_col:
+        type: string?
+        inputBinding:
+          prefix: --hex_id_col=
+          separate: false
     outputs:
       results:
         type: Directory

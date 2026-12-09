@@ -1,49 +1,90 @@
-# EODH workflow starter
+# hex-stats: hexagon statistics from Sentinel-2 ARD on the EO DataHub
 
-A template for a workflow that runs on the EO DataHub Workflow Runner and writes STAC outputs that the Hub's map viewer can render.
+An EO DataHub Workflow Runner (ADES) workflow that computes per-hexagon Sentinel-2 statistics from the EODH
+`sentinel2_ard` collection. Built from the [eodh-workflow-starter](https://github.com/EO-DataHub/eodh-workflow-starter)
+template; [AGENTS.md](AGENTS.md) describes the conversion rules and checks.
 
-The example workflow computes NDVI from the red and near-infrared bands of one Sentinel-2 item. It writes a Cloud Optimised GeoTIFF (COG), and a STAC catalog with renders, that pass every check from a unit test to a run of the Docker image through `cwltool`.
+## What a job does
 
-To turn your own code into a workflow, give a coding agent [AGENTS.md](AGENTS.md), or follow it yourself. It lists what to decide first, the conversion steps, the rules the Hub depends on, and how to release.
+1. Downloads the hexagon grid from `hex_url` (GeoPackage, GeoParquet or GeoJSON, any CRS).
+2. Searches `sentinel2_ard` between `start_date` and `end_date`, groups the tiles of each satellite pass, keeps passes
+   that cover at least 98 % of the grid, and ranks them by cloud **over the hexagons** (from each item's `cloud` mask).
+3. Computes coverage-weighted statistics for every hexagon with [exactextract](https://isciences.github.io/exactextract/)
+   from the clearest pass.
+4. Recomputes hexagons that are not `good` from up to two more passes within 30 days, keeping a new result only when it
+   covers more of the hexagon. Each hexagon's statistics come from one date, which is recorded.
+5. Writes the outputs below as one STAC item in a new collection for each run.
 
-## Start a workflow from the template
+## Inputs
 
-Prerequisites:
+| Input | Required | Default | Meaning |
+|---|---|---|---|
+| `hex_url` | yes | — | HTTPS URL of the hexagon grid, e.g. a file under your workspace's `public/` folder |
+| `start_date` | no | `2025-05-01` | First date to search (YYYY-MM-DD) |
+| `end_date` | no | `2025-08-31` | Last date to search (YYYY-MM-DD) |
+| `hex_id_col` | no | `identifier` | Column holding a unique id for each hexagon (row number if missing) |
 
-- [uv](https://docs.astral.sh/uv/)
-- Docker with `buildx`, for `make check-docker`
+Fixed in `src/workflow.py`: bands B02, B03, B04, B08 + NDVI; statistics mean, std, min, max, median; quality `good` =
+at least 80 % of the hexagon's area valid and at least 10 valid pixels; up to 3 passes within 30 days.
 
-Steps:
+## Outputs (one item, id `hex-stats_<pass>`, e.g. `hex-stats_S2C_20250619_ORB137`)
 
-1. On GitHub, select **Use this template**, then create the repository in the EO-DataHub organisation.
-2. Clone the new repository.
-3. Install the dependencies and the pre-commit hooks:
+| Asset | File | Contents |
+|---|---|---|
+| `table` | `<item>.parquet` | GeoParquet, one row per hexagon: `hex_id`, geometry (input CRS), `acquisition`, `acq_date`, `quality` (`good` / `partial` / `no_data`), `valid_frac`, `n_valid`, and `<band>_<stat>` for B02, B03, B04, B08 (reflectance 0–1) and NDVI |
+| `data` | `<item>_ndvi_mean.tif` | COG, float32, NaN nodata: each hexagon filled with its mean NDVI. The map viewer shows it stretched 0–1 with the `rdylgn` colour map |
+| `metadata` | `<item>_metadata.json` | Parameters, passes used (item ids, cloud %), quality rule and counts, per-pass log |
 
-   ```bash
-   make install
-   ```
+The item's properties also list the passes and source items used (`hexstats:*`). The map viewer cannot display the
+GeoParquet table itself; download it from the job results.
 
-4. Run the checks:
+## Run a job from a notebook
 
-   ```bash
-   make check
-   make check-docker
-   ```
+```python
+import pyeodh
 
-5. Follow [AGENTS.md](AGENTS.md) to replace the example with your code.
+client = pyeodh.Client(base_url="https://eodatahub.org.uk", username="<workspace>", token="<api key>")
+ades = client.get_ades()
+ades.deploy_process(cwl_url="https://raw.githubusercontent.com/agstephens/eodh-hex-stats/main/cwl/workflow.cwl")
+job = ades.get_process("hex-stats").execute(
+    {
+        "hex_url": "https://<workspace>.eodatahub-workspaces.org.uk/files/workspaces-eodhp/public/<path>/hexagons.gpkg",
+        "start_date": "2025-05-01",
+        "end_date": "2025-08-31",
+    }
+)
+```
 
-`make help` lists every command.
+To put a grid at a public URL from the Notebook Service:
 
-## Repository layout
+```python
+import os, boto3
 
-| Path | Contents |
-|---|---|
-| `src/workflow.py` | The workflow's code. Replace the example with yours. |
-| `src/main.py` | The entrypoint that the CWL calls |
-| `src/eodh_workflow/` | Helpers. Do not edit them. |
-| `cwl/workflow.cwl` | The workflow definition that the Hub runs |
-| `tests/` | Tests. `tests/fixtures/input_item.json` is a real input item. |
+ws = os.environ["WORKSPACE"]
+boto3.client("s3").upload_file("hexagons.gpkg", "workspaces-eodhp", f"{ws}/public/hex-stats/hexagons.gpkg")
+print(f"https://{ws}.eodatahub-workspaces.org.uk/files/workspaces-eodhp/public/hex-stats/hexagons.gpkg")
+```
 
-## Helpers version
+## Development
 
-The helpers' version is in `src/eodh_workflow/__init__.py`, and changes are in [CHANGELOG.md](CHANGELOG.md). Each version is a tag of this repository.
+Prerequisites: [uv](https://docs.astral.sh/uv/), and Docker with `buildx` for `make check-docker`.
+
+```bash
+make install        # dependencies and pre-commit hooks
+make check          # levels 1-4: lint, unit and end-to-end tests on a faked catalogue, CWL validation
+make check-docker   # level 5: the image through cwltool against the real catalogue
+```
+
+`make check-docker` runs a real (small) job, so it needs network access and a small grid at a public URL. Upload
+`tests/fixtures/check_hexagons.gpkg` (95 hexagons near Staines) with the snippet above to
+`public/hex-stats/check_hexagons.gpkg` in the `ag-ncas-ws1` workspace, or pass another URL:
+`make check-docker HEX_URL=https://...`.
+
+Tests fake the catalogue: `tests/conftest.py` turns the staged fixture item (a real `sentinel2_ard` item with synthetic
+rasters) into fake passes with chosen cloud masks, and replaces `workflow.stac_search`. The template's own helper tests
+and its fetch-mode pattern test use `tests/fixtures/template_example_item.json`, the item they were written for.
+
+## Release
+
+See [AGENTS.md § Release](AGENTS.md#7-release): `make bump VERSION=x.y.z`, merge, tag `vx.y.z`, push the tag; then make
+the `ghcr.io/agstephens/eodh-hex-stats` package public. Push the image before deploying the CWL.
