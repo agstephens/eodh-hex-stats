@@ -5,11 +5,18 @@ This shows the pattern from AGENTS.md, with the network fetch replaced by the st
 
 import types
 
+import numpy as np
 import pystac
 
 import main
-import workflow
 from eodh_workflow import CollectionSpec, ItemSpec, OutputSpec, RasterAsset, output_problems, write_cog_chunked
+
+RENDERS = {"ndvi": {"title": "NDVI", "assets": ["data"], "rescale": [[-1, 1]], "colormap_name": "rdylgn"}}
+
+
+def ndvi(nir, red):
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.clip(np.where(nir + red != 0, (nir - red) / (nir + red), np.nan), -1, 1).astype("float32")
 
 
 def fetch_mode_run(inputs, output_dir):
@@ -18,9 +25,9 @@ def fetch_mode_run(inputs, output_dir):
     item = pystac.Item.from_file(inputs.params["item_url"])
     cog = output_dir / f"{item.id}_ndvi.tif"
     bands = [(item.assets[key].get_absolute_href(), 1) for key in ("nir", "red")]
-    write_cog_chunked(bands, cog, workflow.ndvi)
+    write_cog_chunked(bands, cog, ndvi)
     return OutputSpec(
-        collection=CollectionSpec(id="ndvi", title="NDVI", description="NDVI", renders=workflow.RENDERS),
+        collection=CollectionSpec(id="ndvi", title="NDVI", description="NDVI", renders=RENDERS),
         # Set source_item whenever the data came from a STAC item, so its metadata is carried over.
         items=[ItemSpec(id=f"{item.id}_ndvi", source_item=item.to_dict(), assets={"data": RasterAsset(cog)})],
     )

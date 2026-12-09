@@ -41,9 +41,15 @@ run: fixture  ## Run src/main.py on the fixture, without Docker, into build/out
 image:  ## Build the linux/amd64 image with the tag in the CWL dockerPull
 	docker buildx build --platform linux/amd64 --load -t $(IMAGE) .
 
-check-docker: image fixture  ## Level 5: run the CWL in the image through cwltool, as a non-root user, and validate
+# Fetch mode: level 5 runs the real workflow against the real EODH catalogue, so it needs network access and a
+# small hexagon grid at a public URL. Upload tests/fixtures/check_hexagons.gpkg there (see README.md), or
+# override: make check-docker HEX_URL=https://...
+HEX_URL ?= https://ag-ncas-ws1.eodatahub-workspaces.org.uk/files/workspaces-eodhp/public/hex-stats/check_hexagons.gpkg
+
+check-docker: image  ## Level 5: run the CWL in the image through cwltool, as a non-root user, and validate
 	rm -rf build/cwl-out
-	uv run cwltool --outdir build/cwl-out cwl/workflow.cwl#$(WORKFLOW_ID) --stac_item build/staged
+	uv run cwltool --outdir build/cwl-out cwl/workflow.cwl#$(WORKFLOW_ID) \
+		--hex_url "$(HEX_URL)" --start_date 2025-06-15 --end_date 2025-06-25 --hex_id_col identifier
 	uv run python -m eodh_workflow validate "$$(find build/cwl-out -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 
 bump:  ## Set the workflow version everywhere: make bump VERSION=x.y.z

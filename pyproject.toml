@@ -1,17 +1,25 @@
 [project]
-name = "eodh-workflow-starter"
+name = "eodh-hex-stats"
 # The workflow's version. It must match `s:softwareVersion` and the `dockerPull` tag in cwl/workflow.cwl.
 # Change all three with `make bump VERSION=x.y.z`.
 version = "0.1.0"
-description = "Starter for EODH Workflow Runner workflows that write renderable STAC outputs"
+description = "EODH workflow: per-hexagon Sentinel-2 ARD statistics with cloud-gap filling"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "affine>=3.0.1",
+    "exactextract>=0.3.0",
+    "geopandas>=1.2.1",
     "numpy>=2.3.2",
+    "pandas>=3.1.2",
     "psutil>=5.9",
+    "pyarrow>=26.0.1",
+    "pyogrio>=0.13.0",
     "pystac[validation]>=1.14",
     "rasterio>=1.5",
+    "requests>=2.34.2",
     "rio-cogeo>=7.0.4",
+    "shapely>=2.2.0",
 ]
 
 [dependency-groups]
