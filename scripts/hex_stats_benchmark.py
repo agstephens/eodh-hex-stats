@@ -10,6 +10,7 @@ Commands
            not yet submitted, wait, then report.
   collect  Report on an earlier run from its jobs.json, without submitting anything (e.g. to add --combine).
   show     Map the outputs (mean-NDVI raster and quality per hexagon) of one job.
+  balance  Show the workspace's credit balance and recent usage by SKU.
 
 Start small
 -----------
@@ -31,12 +32,20 @@ What a run writes (in benchmark_<UTC time>/, or --out-dir)
   benchmark.csv  one row per month: status, timings, pass used, quality, median NDVI and NDII, output URLs
   outputs.csv    the URLs of every successful job's outputs (GeoParquet table, mean-NDVI COG, metadata)
   benchmark.png  run time, hexagon quality and median indices per month
-  report.pdf     the benchmark report: totals and duration statistics, failures and problems, charts,
-                 a job timeline, and every job
+  report.pdf     the benchmark report: totals and duration statistics, credits used, failures and problems,
+                 charts, a job timeline, and every job
+  accounting.csv credits and quantity used per SKU (compute, storage, data transfer) between the readings
   With --combine: one Parquet file of all months' statistics (a `month` column, no geometry) and
   hexagons.parquet (GeoParquet, one row per hexagon) to join on hex_id. A combined file estimated at
   up to 500 MB is written to --data-dir if given, else the current directory; above 500 MB it is only
   written to a --data-dir outside your home directory.
+
+Credits: `run` reads the workspace's credit balance and its usage per SKU before submitting anything.
+When every job has finished it reads the job results, then waits until --ledger-wait minutes (default 15)
+after the last job finished, because the Hub's ledger takes about 10 minutes to catch up, and reads both
+again. The report gives the fall in balance and the usage per SKU between the two readings. These are
+for the whole workspace, so anything else running in it meanwhile is counted too. If the wait is
+interrupted, `collect` takes the second reading.
 
 `run` and `resume` first make sure the Hub has hex-stats at WORKFLOW_VERSION, deploying or updating it
 if needed (skip with --no-deploy). Long runs: start them inside `screen` or `tmux`, or with `nohup`, so
@@ -45,7 +54,7 @@ they survive a dropped connection; if they stop anyway, `resume` picks up where 
 Credentials (environment variables, or a .env file in the working directory)
 --------------------------------------------------------------------------------
   EODH_TOKEN        Token for the Hub API (deploying, submitting and checking jobs).
-  EODH_API_KEY      DataHub API key for downloading results over HTTPS
+  EODH_API_KEY      DataHub API key for downloading results over HTTPS and reading credits
                     (Workspaces > Credentials > DataHub API Key). Defaults to EODH_TOKEN.
   EODH_WORKSPACE    Workspace name (default: ag-ncas-ws1).
   For --fetch s3: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN from
@@ -65,6 +74,7 @@ import os
 import sys
 import time
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 
 import matplotlib
@@ -92,6 +102,7 @@ DEFAULT_WORKSPACE = "ag-ncas-ws1"
 DEFAULT_GRID = "public/hex-stats/T2AT_CROME2020_WGS84.gpkg"
 SAMPLE_GRID = "public/hex-stats/check_hexagons.gpkg"  # 95 hexagons near Staines, for quick test runs
 DEFAULT_MAX_PARALLEL = 10  # ADES jobs running at once
+DEFAULT_LEDGER_WAIT = 15  # minutes after the last job finishes before reading the credits used
 LOCAL_LIMIT_MB = 500  # a combined file estimated above this needs a --data-dir outside the home directory
 DONE = ("successful", "failed", "dismissed")
 MAX_SUBMIT_ATTEMPTS = 3  # a month whose submission keeps failing is recorded as not submitted
@@ -177,6 +188,7 @@ class JobRecord:
         jobs: dict | None = None,
         problems: list | None = None,
         sample: bool = False,
+        accounting: dict | None = None,
     ):
         self.path, self.hex_url, self.windows = path, hex_url, windows
         self.max_parallel, self.sample = max_parallel, sample
@@ -184,6 +196,7 @@ class JobRecord:
         self.problems = problems or []  # [{time, month, problem}], kept in jobs.json
         self.notes: list[str] = []  # about this report only (e.g. a combined file not written), not kept
         self.combined: str | None = None
+        self.accounting = accounting or {}  # credit readings: {usage_since, before, after, skus}
 
     @classmethod
     def load(cls, path: Path) -> JobRecord:
@@ -205,6 +218,7 @@ class JobRecord:
             jobs,
             data.get("problems", []),
             data.get("sample", False),
+            data.get("accounting"),
         )
 
     def save(self) -> None:
@@ -220,6 +234,7 @@ class JobRecord:
                 for label, info in self.jobs.items()
             },
             "problems": self.problems,
+            "accounting": self.accounting,
         }
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2))
@@ -309,6 +324,157 @@ def attach_jobs(ades, record: JobRecord) -> dict:
             log.error(f"{label}: could not find job {info['job_id']} ({e})")
             record.problem(label, f"could not find job {info['job_id']} on the Hub: {e}")
     return jobs
+
+
+# ---------------------------------------------------------------------------------------------- credits
+class AccountingError(RuntimeError):
+    pass
+
+
+def sku_group(sku: str) -> str:
+    """Compute, storage or other, for the report (SKU names as the accounting service defines them)."""
+    s = sku.lower()
+    if "cpu" in s or "memory" in s:
+        return "compute"
+    if "storage" in s:
+        return "storage"
+    return "data transfer and API calls"
+
+
+class Accounting:
+    """The Hub's accounting API: the workspace's credit balance, and its usage (quantity and credits) per SKU.
+
+    The ledger is updated from the metering about 10 minutes after the usage, so a reading taken straight
+    after a run misses its last jobs: `run` waits --ledger-wait minutes after the last job finishes.
+    """
+
+    def __init__(self, workspace: str, tokens: list[str]):
+        self.workspace = workspace
+        self.tokens = list(dict.fromkeys(t for t in tokens if t))  # in order, without repeats
+        self.base = f"{HUB_URL}/api/workspaces/{workspace}/accounting"
+
+    def _get(self, url: str, params: dict | None = None):
+        last = None
+        for token in self.tokens:  # the first token the API accepts is kept for later calls
+            r = requests.get(url, params=params, headers={"Authorization": f"Bearer {token}"}, timeout=60)
+            if r.status_code in (401, 403):
+                last = r.status_code
+                continue
+            r.raise_for_status()
+            self.tokens = [token] + [t for t in self.tokens if t != token]
+            return r.json()
+        raise AccountingError(f"HTTP {last}: no token was accepted for workspace '{self.workspace}'")
+
+    def balance(self) -> dict:
+        return self._get(f"{self.base}/balance")
+
+    def usage_by_sku(self, start: dt.datetime, end: dt.datetime) -> dict:
+        """{sku: {quantity, credits}} for usage from `start` to `end`, summed over daily totals."""
+        params = {"start": iso(start), "end": iso(end), "time-aggregation": "day", "group-by": "sku", "limit": 1000}
+        totals: dict = {}
+        for _ in range(100):  # pages; a 7-year window at one row per SKU per day fits in a few
+            rows = self._get(f"{self.base}/usage-data", params)
+            for row in rows:
+                t = totals.setdefault(row.get("item") or "unknown", {"quantity": 0.0, "credits": Decimal(0)})
+                t["quantity"] += float(row.get("quantity") or 0)
+                t["credits"] += Decimal(str(row.get("credits") or 0))
+            if len(rows) < params["limit"]:
+                break
+            params["after"] = rows[-1]["uuid"]
+        return {k: {"quantity": v["quantity"], "credits": str(v["credits"])} for k, v in sorted(totals.items())}
+
+    def skus(self) -> dict:
+        """{sku: {name, unit}}; empty if the list is not available."""
+        try:
+            items = self._get(f"{HUB_URL}/api/accounting/skus")
+        except Exception as e:
+            log.debug(f"Could not list SKUs: {e}")
+            return {}
+        return {i["sku"]: {"name": i.get("name") or i["sku"], "unit": i.get("unit") or ""} for i in items}
+
+    def snapshot(self, since: dt.datetime) -> dict:
+        """The balance now, and usage per SKU from `since` until now. Both readings of a run use one `since`."""
+        now = utc_now()
+        b = self.balance()
+        return {
+            "taken_at": iso(now),
+            "balance": str(b["balance"]),
+            "balance_as_of": b.get("as_of"),
+            "status": b.get("status"),
+            "usage_since": iso(since),
+            "usage": self.usage_by_sku(since, now),
+        }
+
+
+def take_snapshot(acct: Accounting | None, record: JobRecord, which: str) -> None:
+    """Record the 'before' or 'after' reading in jobs.json. A failure is a problem, not a reason to stop."""
+    if acct is None:
+        return
+    since = from_iso(record.accounting.get("usage_since")) or utc_now().replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    try:
+        snap = acct.snapshot(since)
+    except Exception as e:
+        log.warning(f"Could not read the workspace's credits ({which} the run): {e}")
+        record.problem(None, f"credits not recorded {which} the run: {e}")
+        return
+    record.accounting.update({which: snap, "usage_since": iso(since)})
+    if "skus" not in record.accounting:
+        record.accounting["skus"] = acct.skus()
+    record.save()
+    log.info(f"Workspace balance {which} the run: {snap['balance']} credits")
+
+
+def wait_for_ledger(record: JobRecord, minutes: float) -> None:
+    """Sleep until `minutes` after the last job finished, so the ledger has caught up with the run."""
+    finished = [from_iso(j.get("seen_finished_at")) for j in record.jobs.values()]
+    finished = [t for t in finished if t is not None]
+    last = max(finished) if finished else utc_now()
+    due = last + dt.timedelta(minutes=minutes)
+    remaining = (due - utc_now()).total_seconds()
+    if remaining <= 0:
+        return
+    log.info(
+        f"Waiting {remaining / 60:.0f} min (until {due:%H:%M} UTC, {minutes:g} min after the last job finished) "
+        "for the accounting ledger to catch up. If you stop it, `collect` takes the reading later."
+    )
+    while remaining > 0:
+        time.sleep(min(remaining, 300))
+        remaining = (due - utc_now()).total_seconds()
+        if remaining > 0:
+            log.info(f"  {remaining / 60:.0f} min to go")
+
+
+def credits_used(acc: dict) -> dict | None:
+    """Credits used between the readings: from the balance, and per SKU. None without both readings."""
+    before, after = acc.get("before"), acc.get("after")
+    if not before or not after:
+        return None
+    skus = acc.get("skus") or {}
+    rows = []
+    for sku in sorted(set(before["usage"]) | set(after["usage"])):
+        b = before["usage"].get(sku, {"quantity": 0.0, "credits": "0"})
+        a = after["usage"].get(sku, {"quantity": 0.0, "credits": "0"})
+        rows.append(
+            {
+                "sku": sku,
+                "name": skus.get(sku, {}).get("name", sku),
+                "unit": skus.get(sku, {}).get("unit", ""),
+                "group": sku_group(sku),
+                "quantity": a["quantity"] - b["quantity"],
+                "credits": Decimal(a["credits"]) - Decimal(b["credits"]),
+            }
+        )
+    return {
+        "before": Decimal(before["balance"]),
+        "after": Decimal(after["balance"]),
+        "used": Decimal(before["balance"]) - Decimal(after["balance"]),
+        "sku_total": sum((r["credits"] for r in rows), Decimal(0)),
+        "rows": rows,
+        "before_at": from_iso(before["taken_at"]),
+        "after_at": from_iso(after["taken_at"]),
+    }
 
 
 # ---------------------------------------------------------------------------------------------- reading results
@@ -773,6 +939,103 @@ def table_pages(pdf: PdfPages, bench: pd.DataFrame, foot: str) -> None:
         plt.close(fig)
 
 
+def fmt_credits(x: Decimal) -> str:
+    return f"{x:,.2f}" if abs(x) >= 10 else f"{x:.4f}".rstrip("0").rstrip(".") if x else "0"
+
+
+def fmt_quantity(q: float, unit: str) -> str:
+    text = f"{q:,.0f}" if abs(q) >= 100 else f"{q:,.3g}"
+    return f"{text} {unit}".strip()
+
+
+def credit_lines(record: JobRecord, h: dict) -> list[str]:
+    """The report's Credits section."""
+    acc = record.accounting
+    cu = credits_used(acc)
+    if cu is None:
+        if not acc:
+            return ["Not recorded: the run used --no-accounting, or began before credits were recorded."]
+        if acc.get("before"):
+            return wrap(
+                f"Balance before the run: {fmt_credits(Decimal(acc['before']['balance']))} credits. The reading "
+                "after the run was not taken: run `collect` on jobs.json to take it."
+            )
+        return ["Not recorded: the reading before the run failed (see problems)."]
+    finished = [from_iso(j.get("seen_finished_at")) for j in record.jobs.values() if j.get("seen_finished_at")]
+    lag = ""
+    if finished:
+        lag = f", {(cu['after_at'] - max(finished)).total_seconds() / 60:.0f} min after the last job finished"
+    lines = [
+        f"Balance before: {fmt_credits(cu['before'])} credits ({cu['before_at']:%Y-%m-%d %H:%M} UTC)",
+        f"Balance after: {fmt_credits(cu['after'])} credits ({cu['after_at']:%Y-%m-%d %H:%M} UTC{lag})",
+        f"Credits used (fall in balance): {fmt_credits(cu['used'])}",
+    ]
+    if h["successful"]:
+        per = f"Per successful job: {fmt_credits(cu['used'] / h['successful'])}"
+        if h["hexagon_months"]:
+            per += f"; per 1,000 hexagon-months: {fmt_credits(cu['used'] * 1000 / h['hexagon_months'])}"
+        lines.append(per)
+    used_rows = [r for r in cu["rows"] if r["credits"] or r["quantity"]]
+    if used_rows:
+        lines.append("Usage recorded between the two readings, by SKU:")
+        for group in ("compute", "storage", "data transfer and API calls"):
+            for r in [r for r in used_rows if r["group"] == group]:
+                lines += wrap(
+                    f"    {group}: {r['name']} ({r['sku']}): {fmt_quantity(r['quantity'], r['unit'])}, "
+                    f"{fmt_credits(r['credits'])} credits"
+                )
+        lines.append(f"    Total over SKUs: {fmt_credits(cu['sku_total'])} credits")
+        gap = cu["used"] - cu["sku_total"]
+        if abs(gap) >= Decimal("0.01"):
+            lines += wrap(
+                f"The fall in balance and the SKU total differ by {fmt_credits(gap)} credits: credits were "
+                "added or adjusted in the ledger between the readings, or usage before the first reading was "
+                "recorded late."
+            )
+    else:
+        lines.append("No usage was recorded between the two readings.")
+    lines += wrap(
+        "Both readings are for the whole workspace: storage is charged all the time, and anything else run in "
+        "it between the readings (other jobs, notebooks) is included."
+    )
+    return lines
+
+
+def credits_figure(record: JobRecord):
+    """Credits used per SKU, or None if nothing was charged."""
+    cu = credits_used(record.accounting)
+    rows = [r for r in (cu or {}).get("rows", []) if r["credits"]]
+    if not rows:
+        return None
+    rows.sort(key=lambda r: r["credits"])
+    fig, ax = plt.subplots(figsize=(11.7, 8.3))
+    fig.subplots_adjust(left=0.32, right=0.9, top=0.86, bottom=0.12)
+    values = [float(r["credits"]) for r in rows]
+    bars = ax.barh([f"{r['name']}\n({r['group']})" for r in rows], values, color="#257de0", height=0.6)
+    for bar, r in zip(bars, rows):
+        ax.text(
+            bar.get_width(),
+            bar.get_y() + bar.get_height() / 2,
+            f"  {fmt_credits(r['credits'])}  ({fmt_quantity(r['quantity'], r['unit'])})",
+            va="center",
+            fontsize=9,
+            color="#10222E",
+        )
+    ax.set_xlim(0, max(values) * 1.35)
+    ax.set_xlabel("credits used between the two readings", fontsize=9)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.tick_params(labelsize=9)
+    fig.suptitle(
+        f"Credits used by SKU: {fmt_credits(cu['used'])} in total (fall in balance)",
+        x=0.05,
+        ha="left",
+        fontsize=14,
+        weight="bold",
+        color="#0E2433",
+    )
+    return fig
+
+
 def build_report(bench: pd.DataFrame, record: JobRecord, out_dir: Path) -> Path:
     """report.pdf: what ran, outcome, timing, results, failures and problems; charts; timeline; every job."""
     h = headline(bench)
@@ -848,12 +1111,14 @@ def build_report(bench: pd.DataFrame, record: JobRecord, out_dir: Path) -> Path:
                 ("What ran", overview),
                 ("Outcome", outcome),
                 ("Timing", timing),
+                ("Credits", credit_lines(record, h)),
                 ("Results", results),
                 (f"Failures and problems ({n_problems})", problems),
             ],
             foot,
         )
-        for fig in (benchmark_figure(bench), timeline_figure(bench)):
+        figures = [benchmark_figure(bench), timeline_figure(bench), credits_figure(record)]
+        for fig in [f for f in figures if f is not None]:
             fig.text(0.01, 0.005, foot, fontsize=7.5, color="#666")
             pdf.savefig(fig)
             plt.close(fig)
@@ -880,6 +1145,9 @@ def report(bench: pd.DataFrame, record: JobRecord, out_dir: Path) -> None:
     fig = benchmark_figure(bench)
     fig.savefig(out_dir / "benchmark.png", dpi=120)
     plt.close(fig)
+    cu = credits_used(record.accounting)
+    if cu is not None:
+        pd.DataFrame(cu["rows"]).to_csv(out_dir / "accounting.csv", index=False)
     pdf = build_report(bench, record, out_dir)
     record.save()
 
@@ -908,7 +1176,13 @@ def report(bench: pd.DataFrame, record: JobRecord, out_dir: Path) -> None:
         f"job run time min {fmt_duration(h['dur_min'])}, mean {fmt_duration(h['dur_mean'])}, "
         f"max {fmt_duration(h['dur_max'])}."
     )
-    print(f"Report: {pdf}. Also in {out_dir}/: benchmark.csv, outputs.csv, benchmark.png, jobs.json")
+    if cu is not None:
+        print(
+            f"Credits used: {fmt_credits(cu['used'])} (balance {fmt_credits(cu['before'])} -> "
+            f"{fmt_credits(cu['after'])}); by SKU in accounting.csv."
+        )
+    extra = ", accounting.csv" if cu is not None else ""
+    print(f"Report: {pdf}. Also in {out_dir}/: benchmark.csv, outputs.csv, benchmark.png{extra}, jobs.json")
 
 
 # ---------------------------------------------------------------------------------------------- command line
@@ -953,6 +1227,18 @@ def parse_args(argv=None):
             "--no-deploy", action="store_true", help=f"don't check that the Hub has hex-stats {WORKFLOW_VERSION} first"
         )
         output_options(parser)
+        credit_options(parser)
+
+    def credit_options(parser):
+        parser.add_argument(
+            "--ledger-wait",
+            type=float,
+            default=DEFAULT_LEDGER_WAIT,
+            metavar="MINUTES",
+            help=f"wait this long after the last job finishes before reading the credits used (default "
+            f"{DEFAULT_LEDGER_WAIT:g}: the ledger takes about 10 min to update)",
+        )
+        parser.add_argument("--no-accounting", action="store_true", help="don't read the workspace's credits")
 
     r = sub.add_parser("run", help="run one job per month, then report")
     r.add_argument(
@@ -978,11 +1264,39 @@ def parse_args(argv=None):
     c = sub.add_parser("collect", help="report on an earlier run from its jobs.json")
     c.add_argument("--jobs-file", type=Path, required=True)
     output_options(c)
+    credit_options(c)
+    c.add_argument(
+        "--recheck-credits", action="store_true", help="take the reading after the run again (e.g. a day later)"
+    )
+
+    b = sub.add_parser("balance", help="show the workspace's credit balance and today's usage by SKU")
+    b.add_argument("--days", type=float, default=1, help="usage over this many days up to now (default 1)")
 
     s = sub.add_parser("show", help="map the outputs of one job")
     s.add_argument("--job-id", required=True)
     s.add_argument("--out", type=Path, help="PNG path (default: hex_stats_<job id>.png)")
     return p.parse_args(argv)
+
+
+def show_balance(acct: Accounting | None, days: float) -> int:
+    if acct is None:
+        log.error("--no-accounting: nothing to show")
+        return 2
+    b = acct.balance()
+    print(f"Workspace {acct.workspace}: {b['balance']} credits (as of {b.get('as_of')}, status {b.get('status')})")
+    end = utc_now()
+    usage = acct.usage_by_sku(end - dt.timedelta(days=days), end)
+    skus = acct.skus()
+    print(f"Usage over the last {days:g} day(s), by SKU (recent usage takes about 10 min to appear):")
+    for sku, u in usage.items():
+        info = skus.get(sku, {"name": sku, "unit": ""})
+        print(
+            f"  {info['name']} ({sku}): {fmt_quantity(u['quantity'], info['unit'])}, "
+            f"{fmt_credits(Decimal(u['credits']))} credits"
+        )
+    if not usage:
+        print("  none")
+    return 0
 
 
 def dry_run(windows: list[Window], hex_url: str, max_parallel: int) -> int:
@@ -1019,6 +1333,11 @@ def main(argv=None) -> int:
     if not token:
         log.error("Set EODH_TOKEN (environment variable or .env file)")
         return 2
+    acct = None
+    if not getattr(args, "no_accounting", False):
+        acct = Accounting(args.workspace, [os.getenv("EODH_API_KEY"), token])
+    if args.command == "balance":
+        return show_balance(acct, args.days)
     ades = connect(args.workspace, token)
     files = WorkspaceFiles(args.workspace, os.getenv("EODH_API_KEY") or token, args.fetch)
 
@@ -1060,6 +1379,11 @@ def main(argv=None) -> int:
         if not args.no_deploy:
             ensure_deployed(ades)
         jobs = attach_jobs(ades, record) if args.command == "resume" else {}
+        if args.command == "run":
+            take_snapshot(acct, record, "before")
+        elif acct is not None and not record.accounting.get("before"):
+            log.warning("This run has no credit reading from before it started, so credits used can't be reported")
+            acct = None
         log.info(f"Grid {record.hex_url}; output {out_dir}")
         jobs = run_jobs(ades, record, args.poll, jobs)
 
@@ -1072,6 +1396,14 @@ def main(argv=None) -> int:
         combine=args.combine,
         data_dir=args.data_dir,
     )
+    # The credits used: read again once the ledger has caught up (results are read meanwhile, above)
+    acc = record.accounting
+    if acct is not None and acc.get("before") and (not acc.get("after") or getattr(args, "recheck_credits", False)):
+        if all(j.status in DONE for j in jobs.values()):
+            wait_for_ledger(record, args.ledger_wait)
+            take_snapshot(acct, record, "after")
+        else:
+            record.notes.append("credits used not read: jobs are still running; run `collect` once they finish")
     report(bench, record, out_dir)
     return 0 if (bench.status == "successful").all() else 1
 
