@@ -1,0 +1,16 @@
+# Requirements for hex_stats_benchmark.py (Python 3.10 or newer)
+#   python -m venv ~/venvs/hexstats && source ~/venvs/hexstats/bin/activate
+#   pip install -r requirements.txt
+
+pyeodh>=0.1.13          # Hub client: deploy/update the workflow, submit and check jobs
+python-dotenv>=1.0      # read EODH_TOKEN / EODH_API_KEY from a .env file
+requests>=2.31          # download job outputs over HTTPS
+numpy>=1.24
+pandas>=2.0
+geopandas>=0.14         # read the GeoParquet tables
+pyarrow>=14             # Parquet support for geopandas
+rasterio>=1.3           # read the mean-NDVI COG for `show`
+matplotlib>=3.7         # benchmark and map figures (saved as PNG)
+
+# Only for `--fetch s3` (reading outputs with S3 token credentials instead of HTTPS):
+# boto3>=1.34

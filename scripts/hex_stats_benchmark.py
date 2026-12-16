@@ -4,29 +4,37 @@ Run and benchmark the EODH `hex-stats` workflow from the command line (e.g. on J
 
 Commands
 --------
-  deploy   Publish the workflow's CWL to your workspace on the Hub (once per version).
-  run      Run one job per month, wait for them, then summarise and plot the results.
-  collect  Re-summarise jobs from an earlier `run` (from its jobs.json), e.g. after an interruption.
+  deploy   Publish the workflow's CWL to your workspace on the Hub, or update it to WORKFLOW_VERSION.
+  run      Run one job per month, keeping up to --max-parallel jobs running, then summarise and plot.
+  resume   Carry on an interrupted `run` from its jobs.json: re-attach to its jobs, submit the months
+           not yet submitted, wait, then summarise.
+  collect  Re-summarise the jobs of an earlier run from its jobs.json, without submitting anything.
   show     Map the outputs (mean-NDVI raster and quality per hexagon) of one job.
 
 Examples
 --------
-  python hex_stats_benchmark.py deploy
-  python hex_stats_benchmark.py run --months 2025-04:2025-09
-  python hex_stats_benchmark.py run --months 2025-04 2025-07 2025-10 --max-in-flight 1
-  python hex_stats_benchmark.py collect --jobs-file benchmark_20261209T170000/jobs.json
+  python hex_stats_benchmark.py run --months 2020-01:2026-11
+  python hex_stats_benchmark.py run --months 2020-01:2026-11 --max-parallel 5
+  python hex_stats_benchmark.py run --months 2025-04 2025-07 2025-10 --max-parallel 1
+  python hex_stats_benchmark.py resume --jobs-file benchmark_20261216T120000Z/jobs.json
+  python hex_stats_benchmark.py collect --jobs-file benchmark_20261216T120000Z/jobs.json
   python hex_stats_benchmark.py show --job-id 2cb8f732-f3f0-11f1-962e-26592a8af9d1
+
+`run` and `resume` first make sure the Hub has hex-stats at WORKFLOW_VERSION, deploying or updating it
+if needed (skip with --no-deploy). Long runs: start them inside `screen` or `tmux`, or with `nohup`, so
+they survive a dropped connection; if they stop anyway, `resume` picks up where they left off.
 
 Credentials (environment variables, or a .env file in the working directory)
 --------------------------------------------------------------------------------
-  EODH_TOKEN        Token for the Hub API (submitting and checking jobs).
+  EODH_TOKEN        Token for the Hub API (deploying, submitting and checking jobs).
   EODH_API_KEY      DataHub API key for downloading results over HTTPS
                     (Workspaces > Credentials > DataHub API Key). Defaults to EODH_TOKEN.
   EODH_WORKSPACE    Workspace name (default: ag-ncas-ws1).
   For --fetch s3: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN from
                     Workspaces > Credentials > S3 Token (temporary keys).
 
-Requirements: pip install pyeodh python-dotenv pandas geopandas pyarrow matplotlib rasterio requests [boto3]
+Requirements: pip install -r requirements.txt  (pyeodh, python-dotenv, pandas, geopandas, pyarrow,
+matplotlib, rasterio, requests; boto3 for --fetch s3)
 """
 
 from __future__ import annotations
@@ -57,11 +65,14 @@ log = logging.getLogger("hex-stats")
 # ---------------------------------------------------------------------------------------------- settings
 HUB_URL = "https://eodatahub.org.uk"
 PROCESS_ID = "hex-stats"
-CWL_URL = "https://raw.githubusercontent.com/agstephens/eodh-hex-stats/v0.1.0/cwl/workflow.cwl"
+WORKFLOW_VERSION = "0.2.0"
+CWL_URL = f"https://raw.githubusercontent.com/agstephens/eodh-hex-stats/v{WORKFLOW_VERSION}/cwl/workflow.cwl"
 BUCKET = "workspaces-eodhp"
 DEFAULT_WORKSPACE = "ag-ncas-ws1"
 DEFAULT_GRID = "public/hex-stats/T2AT_CROME2020_WGS84.gpkg"
+DEFAULT_MAX_PARALLEL = 10  # ADES jobs running at once
 DONE = ("successful", "failed", "dismissed")
+MAX_SUBMIT_ATTEMPTS = 3  # a month whose submission keeps failing is recorded as not submitted
 QUALITY_COLOURS = {"good": "#257de0", "partial": "#f47230", "no_data": "#c8c8c8"}
 
 
@@ -79,14 +90,19 @@ def connect(workspace: str, token: str):
     return client.get_ades()
 
 
-def ensure_deployed(ades, cwl_url: str = CWL_URL, force: bool = False) -> None:
-    """Deploy the workflow unless a process with its id is already there."""
-    deployed = [p.id for p in ades.get_processes()]
-    if PROCESS_ID in deployed and not force:
-        log.info(f"'{PROCESS_ID}' is already deployed")
+def ensure_deployed(ades, cwl_url: str = CWL_URL, version: str = WORKFLOW_VERSION, force: bool = False) -> None:
+    """Deploy the workflow if it is missing; update it if the Hub has another version (or `force`)."""
+    if PROCESS_ID not in [p.id for p in ades.get_processes()]:
+        ades.deploy_process(cwl_url=cwl_url)
+        log.info(f"Deployed '{PROCESS_ID}' {version} from {cwl_url}")
         return
-    ades.deploy_process(cwl_url=cwl_url)
-    log.info(f"Deployed '{PROCESS_ID}' from {cwl_url}")
+    process = ades.get_process(PROCESS_ID)
+    deployed = getattr(process, "version", None)
+    if deployed == version and not force:
+        log.info(f"'{PROCESS_ID}' {version} is already deployed")
+        return
+    process.update(cwl_url=cwl_url)
+    log.info(f"Updated '{PROCESS_ID}' from {deployed or 'an unknown version'} to {version}")
 
 
 def submit(ades, hex_url: str, start: str, end: str):
@@ -111,39 +127,114 @@ def parse_months(specs: list[str]) -> list[Window]:
     return [Window(str(p), p.start_time.strftime("%Y-%m-%d"), p.end_time.strftime("%Y-%m-%d")) for p in unique]
 
 
-# ---------------------------------------------------------------------------------------------- running jobs
-def run_jobs(ades, windows: list[Window], hex_url: str, max_in_flight: int, poll_s: int, jobs_file: Path) -> dict:
-    """Submit one job per window (at most `max_in_flight` at once) and wait for all of them.
+# ---------------------------------------------------------------------------------------------- the job record
+class JobRecord:
+    """jobs.json: the run's grid, every month planned, and the job id of each month submitted so far.
 
-    The job ids are written to `jobs_file` as soon as each job is submitted, so `collect` can pick up
-    the results if this script is interrupted.
+    It is rewritten after every submission, so `resume` and `collect` can carry on from it.
     """
-    jobs, queue = {}, list(windows)
-    record = {"hex_url": hex_url, "jobs": {}}
-    while queue or any(j.status not in DONE for j in jobs.values()):
-        running = sum(j.status not in DONE for j in jobs.values())
-        while queue and running < max_in_flight:
+
+    def __init__(self, path: Path, hex_url: str, windows: list[Window], submitted: dict | None = None):
+        self.path, self.hex_url, self.windows = path, hex_url, windows
+        self.submitted = submitted or {}  # month label -> job id
+
+    @classmethod
+    def load(cls, path: Path) -> JobRecord:
+        data = json.loads(path.read_text())
+        # older files hold only "jobs": {label: {job_id, start, end}}
+        months = data.get("months") or [
+            {"label": label, "start": info["start"], "end": info["end"]} for label, info in data["jobs"].items()
+        ]
+        windows = [Window(m["label"], m["start"], m["end"]) for m in months]
+        submitted = {label: info["job_id"] for label, info in data.get("jobs", {}).items()}
+        return cls(path, data["hex_url"], windows, submitted)
+
+    def save(self) -> None:
+        by_label = {w.label: w for w in self.windows}
+        data = {
+            "hex_url": self.hex_url,
+            "workflow_version": WORKFLOW_VERSION,
+            "months": [{"label": w.label, "start": w.start, "end": w.end} for w in self.windows],
+            "jobs": {
+                label: {"job_id": jid, "start": by_label[label].start, "end": by_label[label].end}
+                for label, jid in self.submitted.items()
+            },
+        }
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2))
+        tmp.replace(self.path)  # never leave a half-written file behind
+
+    def pending(self) -> list[Window]:
+        return [w for w in self.windows if w.label not in self.submitted]
+
+
+# ---------------------------------------------------------------------------------------------- running jobs
+def safe_refresh(job) -> None:
+    """Refresh a job's status; a failed request is logged and retried at the next poll."""
+    try:
+        job.refresh()
+    except Exception as e:  # network blips must not stop a long benchmark
+        log.warning(f"Could not refresh job {job.id} ({e}); will retry")
+
+
+def run_jobs(ades, record: JobRecord, max_parallel: int, poll_s: int, jobs: dict | None = None) -> dict:
+    """Keep up to `max_parallel` jobs running until every month in `record` has been submitted and finished.
+
+    `jobs` holds jobs already submitted (for `resume`). A new job is submitted as soon as one finishes.
+    Returns {month label: job}.
+    """
+    jobs = dict(jobs or {})
+    queue = record.pending()
+    attempts: dict[str, int] = {}
+    started = time.monotonic()
+    log.info(
+        f"{len(record.windows)} months: {len(jobs)} already submitted, {len(queue)} to submit; "
+        f"up to {max_parallel} at once"
+    )
+    while True:
+        running = [m for m, j in jobs.items() if j.status not in DONE]
+        while queue and len(running) < max_parallel:
             w = queue.pop(0)
-            jobs[w.label] = submit(ades, hex_url, w.start, w.end)
-            record["jobs"][w.label] = {"job_id": jobs[w.label].id, "start": w.start, "end": w.end}
-            jobs_file.write_text(json.dumps(record, indent=2))
-            log.info(f"{w.label}: submitted job {jobs[w.label].id} ({w.start} to {w.end})")
-            running += 1
+            try:
+                job = submit(ades, record.hex_url, w.start, w.end)
+            except Exception as e:
+                attempts[w.label] = attempts.get(w.label, 0) + 1
+                if attempts[w.label] < MAX_SUBMIT_ATTEMPTS:
+                    log.warning(f"{w.label}: submission failed ({e}); will retry")
+                    queue.append(w)
+                else:
+                    log.error(f"{w.label}: submission failed {MAX_SUBMIT_ATTEMPTS} times ({e}); skipping")
+                break  # try again after the next poll
+            jobs[w.label] = job
+            record.submitted[w.label] = job.id
+            record.save()
+            running.append(w.label)
+            log.info(f"{w.label}: submitted job {job.id} ({w.start} to {w.end})")
+        if not queue and not running:
+            break
         time.sleep(poll_s)
-        for j in jobs.values():
-            if j.status not in DONE:
-                j.refresh()
-        log.info("Status: " + ", ".join(f"{m} {j.status}" for m, j in jobs.items()))
+        for m in running:
+            safe_refresh(jobs[m])
+            if jobs[m].status in DONE:
+                log.info(f"{m}: {jobs[m].status}")
+        statuses = [j.status for j in jobs.values()]
+        log.info(
+            f"Progress after {(time.monotonic() - started) / 60:.0f} min: "
+            f"{sum(s not in DONE for s in statuses)} running, {statuses.count('successful')} successful, "
+            f"{sum(s in ('failed', 'dismissed') for s in statuses)} failed, {len(queue)} waiting"
+        )
     return jobs
 
 
-def load_jobs(ades, jobs_file: Path) -> tuple[dict, list[Window]]:
-    record = json.loads(jobs_file.read_text())
-    jobs, windows = {}, []
-    for label, info in record["jobs"].items():
-        jobs[label] = ades.get_job(info["job_id"])
-        windows.append(Window(label, info["start"], info["end"]))
-    return jobs, windows
+def attach_jobs(ades, record: JobRecord) -> dict:
+    """Re-attach to the jobs a record has submitted."""
+    jobs = {}
+    for label, job_id in record.submitted.items():
+        try:
+            jobs[label] = ades.get_job(job_id)
+        except Exception as e:
+            log.error(f"{label}: could not find job {job_id} ({e})")
+    return jobs
 
 
 # ---------------------------------------------------------------------------------------------- reading results
@@ -183,10 +274,17 @@ def seconds_between(a, b) -> float:
 
 
 def summarise_job(window: Window, job, files: WorkspaceFiles, tables_dir: Path | None) -> dict:
-    """One benchmark row: timing, status, and (for successful jobs) quality and NDVI from the outputs."""
+    """One benchmark row: timing, status, and (for successful jobs) quality and indices from the outputs."""
     started, finished = getattr(job, "started", None), getattr(job, "finished", None)
-    row = dict(month=window.label, start=window.start, end=window.end, job_id=job.id, status=job.status,
-               run_s=seconds_between(started, finished), message=job.message)
+    row = dict(
+        month=window.label,
+        start=window.start,
+        end=window.end,
+        job_id=job.id,
+        status=job.status,
+        run_s=seconds_between(started, finished),
+        message=job.message,
+    )
     if job.status != "successful":
         return row
     item = job.get_result_items()[0]
@@ -204,6 +302,7 @@ def summarise_job(window: Window, job, files: WorkspaceFiles, tables_dir: Path |
         partial_pct=100 * counts.get("partial", 0) / n,
         no_data_pct=100 * counts.get("no_data", 0) / n,
         ndvi_median=float(table.NDVI_mean.median()),
+        ndii_median=float(table.NDII_mean.median()) if "NDII_mean" in table.columns else np.nan,
         dates_used=", ".join(sorted(table.acq_date.dt.strftime("%m-%d").dropna().unique())),
         results=item.assets["table"].href.rsplit("/", 1)[0],
     )
@@ -216,6 +315,9 @@ def summarise(jobs: dict, windows: list[Window], files: WorkspaceFiles, out_dir:
         tables_dir.mkdir(exist_ok=True)
     rows = []
     for w in windows:
+        if w.label not in jobs:
+            rows.append(dict(month=w.label, start=w.start, end=w.end, status="not submitted"))
+            continue
         try:
             rows.append(summarise_job(w, jobs[w.label], files, tables_dir))
         except PermissionError:
@@ -228,18 +330,23 @@ def summarise(jobs: dict, windows: list[Window], files: WorkspaceFiles, out_dir:
 
 # ---------------------------------------------------------------------------------------------- plots
 def style(axes, labels):
+    """Month labels on every axis; with many months, label only January and July so they stay readable."""
     x = np.arange(len(labels))
+    keep = [i for i, lab in enumerate(labels) if len(labels) <= 18 or lab[-2:] in ("01", "07")]
     for a in axes:
-        a.set_xticks(x)
-        a.set_xticklabels(labels, fontsize=8)
+        a.set_xticks([x[i] for i in keep])
+        a.set_xticklabels([labels[i] for i in keep], fontsize=8, rotation=0 if len(labels) <= 18 else 45)
         a.spines[["top", "right"]].set_visible(False)
     return x
 
 
 def plot_benchmark(bench: pd.DataFrame, path: Path) -> None:
-    """Run time, hexagon quality (with the main pass's cloud) and median NDVI per month."""
-    b = bench.reindex(columns=["run_s", "main_cloud_pct", "good_pct", "partial_pct", "no_data_pct", "ndvi_median"])
-    fig, (a1, a2, a3) = plt.subplots(1, 3, figsize=(17, 4.5))
+    """Run time, hexagon quality (with the main pass's cloud) and median NDVI and NDII per month."""
+    cols = ["run_s", "main_cloud_pct", "good_pct", "partial_pct", "no_data_pct", "ndvi_median", "ndii_median"]
+    b = bench.reindex(columns=cols)
+    many = len(b) > 18
+    width = 17 if not many else min(30, 8 + 0.3 * len(b))
+    fig, (a1, a2, a3) = plt.subplots(3, 1, figsize=(width, 12)) if many else plt.subplots(1, 3, figsize=(17, 4.5))
     x = style((a1, a2, a3), list(b.index.astype(str)))
 
     a1.bar(x, b.run_s.fillna(0) / 60, color="#257de0")
@@ -251,21 +358,37 @@ def plot_benchmark(bench: pd.DataFrame, path: Path) -> None:
         vals = b[col].fillna(0).to_numpy(float)
         a2.bar(x, vals, bottom=bottom, color=colour, label=label.replace("_", " "))
         bottom += vals
-    for xi, cloud, status in zip(x, b.main_cloud_pct, bench.status):
-        a2.text(xi, 101, f"{cloud:.0f}% cloud" if np.isfinite(cloud) else status, ha="center", va="bottom",
-                fontsize=7, color="#555")
-    a2.set_ylim(0, 110)
+    if not many:  # cloud labels only fit above a few bars
+        for xi, cloud, status in zip(x, b.main_cloud_pct, bench.status):
+            a2.text(
+                xi,
+                101,
+                f"{cloud:.0f}% cloud" if np.isfinite(cloud) else status,
+                ha="center",
+                va="bottom",
+                fontsize=7,
+                color="#555",
+            )
+    failed = [i for i, s in enumerate(bench.status) if s != "successful"]
+    for i in failed:  # an empty bar would look like zero quality: say what happened instead
+        a2.text(x[i], 50, bench.status.iloc[i], ha="center", va="center", rotation=90, fontsize=7, color="#555")
+    a2.set_ylim(0, 125)  # headroom above 100% for the legend and cloud labels
+    a2.set_yticks([0, 20, 40, 60, 80, 100])
     a2.set_ylabel("% of hexagons")
     a2.set_title("Hexagon quality", fontsize=10)
-    a2.legend(frameon=False, fontsize=8, loc="lower left")
+    a2.legend(frameon=False, fontsize=8, loc="upper left", ncol=3)
 
-    ndvi = b.ndvi_median.to_numpy(float)
-    a3.plot(x, ndvi, "o-", color="#00b894")
-    for xi, v in zip(x, ndvi):
-        if np.isfinite(v):
-            a3.text(xi, v + 0.02, f"{v:.2f}", ha="center", fontsize=8)
-    a3.set_ylim(0, 1)
-    a3.set_title("Median of hexagon mean NDVI", fontsize=10)
+    for col, colour, label in [("ndvi_median", "#00b894", "NDVI"), ("ndii_median", "#7a5cc4", "NDII")]:
+        vals = b[col].to_numpy(float)
+        a3.plot(x, vals, "o-", color=colour, label=label, markersize=4 if many else 6)
+        if not many:
+            for xi, v in zip(x, vals):
+                if np.isfinite(v):
+                    a3.text(xi, v + 0.02, f"{v:.2f}", ha="center", fontsize=8)
+    a3.set_ylim(-0.2, 1)
+    a3.axhline(0, color="#bbb", linewidth=0.8)
+    a3.set_title("Median of hexagon mean NDVI and NDII", fontsize=10)
+    a3.legend(frameon=False, fontsize=8, loc="upper right")
 
     fig.tight_layout()
     fig.savefig(path, dpi=120)
@@ -290,9 +413,12 @@ def plot_result(job, files: WorkspaceFiles, path: Path) -> str:
         sub = table[table.quality == q]
         if len(sub):
             sub.plot(ax=a2, color=colour, edgecolor="white", linewidth=0.2)
-    a2.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=c) for c in QUALITY_COLOURS.values()],
-              labels=[f"{q} ({(table.quality == q).sum():,})" for q in QUALITY_COLOURS], frameon=False,
-              loc="lower left")
+    a2.legend(
+        handles=[plt.Rectangle((0, 0), 1, 1, color=c) for c in QUALITY_COLOURS.values()],
+        labels=[f"{q} ({(table.quality == q).sum():,})" for q in QUALITY_COLOURS],
+        frameon=False,
+        loc="lower left",
+    )
     a2.set_title("Quality per hexagon", fontsize=10)
     for a in (a1, a2):
         a.set_aspect("equal")
@@ -301,25 +427,53 @@ def plot_result(job, files: WorkspaceFiles, path: Path) -> str:
     fig.savefig(path, dpi=120)
     plt.close(fig)
     dates = sorted(table.acq_date.dt.strftime("%Y-%m-%d").dropna().unique())
-    return (f"{len(table):,} hexagons | NDVI mean {np.nanmean(table.NDVI_mean):.3f} "
-            f"({table.NDVI_mean.min():.3f} to {table.NDVI_mean.max():.3f}) | dates {dates}")
+    return (
+        f"{len(table):,} hexagons | NDVI mean {np.nanmean(table.NDVI_mean):.3f} "
+        f"({table.NDVI_mean.min():.3f} to {table.NDVI_mean.max():.3f}) | dates {dates}"
+    )
 
 
 # ---------------------------------------------------------------------------------------------- reporting
-SUMMARY_ROUNDING = {"run_s": 0, "main_cloud_pct": 1, "good_pct": 1, "partial_pct": 1, "no_data_pct": 1,
-                    "ndvi_median": 3}
+SUMMARY_ROUNDING = {
+    "run_s": 0,
+    "main_cloud_pct": 1,
+    "good_pct": 1,
+    "partial_pct": 1,
+    "no_data_pct": 1,
+    "ndvi_median": 3,
+    "ndii_median": 3,
+}
 
 
 def report(bench: pd.DataFrame, out_dir: Path) -> None:
     bench.to_csv(out_dir / "benchmark.csv")
     plot_benchmark(bench, out_dir / "benchmark.png")
-    cols = [c for c in ["status", "run_s", "main_pass", "main_cloud_pct", "passes_used", "good_pct", "partial_pct",
-                        "no_data_pct", "ndvi_median", "dates_used"] if c in bench.columns]
-    with pd.option_context("display.width", 200, "display.max_columns", None):
+    cols = [
+        c
+        for c in [
+            "status",
+            "run_s",
+            "main_pass",
+            "main_cloud_pct",
+            "passes_used",
+            "good_pct",
+            "partial_pct",
+            "no_data_pct",
+            "ndvi_median",
+            "ndii_median",
+            "dates_used",
+        ]
+        if c in bench.columns
+    ]
+    with pd.option_context("display.width", 220, "display.max_columns", None, "display.max_rows", None):
         print(bench[cols].round(SUMMARY_ROUNDING).to_string())
-    ok = (bench.status == "successful").sum()
-    print(f"\n{ok} of {len(bench)} months succeeded. Results in {out_dir}/: benchmark.csv, benchmark.png"
-          + (", tables/" if (out_dir / "tables").exists() else ""))
+    ok = bench.status == "successful"
+    print(
+        f"\n{ok.sum()} of {len(bench)} months succeeded"
+        + (f"; median run time {bench.run_s[ok].median() / 60:.1f} min per job" if ok.any() else "")
+        + f". Results in {out_dir}/: benchmark.csv, benchmark.png"
+        + (", tables/" if (out_dir / "tables").exists() else "")
+    )
 
 
 # ---------------------------------------------------------------------------------------------- command line
@@ -330,19 +484,40 @@ def parse_args(argv=None):
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="command", required=True)
 
-    d = sub.add_parser("deploy", help="publish the workflow CWL to the Hub")
+    d = sub.add_parser("deploy", help=f"deploy the workflow, or update it to {WORKFLOW_VERSION}")
     d.add_argument("--cwl-url", default=CWL_URL)
-    d.add_argument("--force", action="store_true", help="deploy even if the process is already there")
+    d.add_argument("--force", action="store_true", help="update even if the Hub reports the same version")
+
+    def running_options(parser):
+        parser.add_argument(
+            "--max-parallel",
+            "--max-in-flight",
+            dest="max_parallel",
+            type=int,
+            default=DEFAULT_MAX_PARALLEL,
+            help=f"ADES jobs running at once (default {DEFAULT_MAX_PARALLEL}; 1 = one after another)",
+        )
+        parser.add_argument("--poll", type=int, default=30, help="seconds between status checks")
+        parser.add_argument("--keep-tables", action="store_true", help="also save each month's GeoParquet table")
+        parser.add_argument(
+            "--no-deploy", action="store_true", help=f"don't check that the Hub has hex-stats {WORKFLOW_VERSION} first"
+        )
 
     r = sub.add_parser("run", help="run one job per month and summarise them")
-    r.add_argument("--months", nargs="+", required=True, metavar="YYYY-MM[:YYYY-MM]",
-                   help="months or ranges, e.g. 2025-04:2025-09 or 2025-04 2025-07")
+    r.add_argument(
+        "--months",
+        nargs="+",
+        required=True,
+        metavar="YYYY-MM[:YYYY-MM]",
+        help="months or ranges, e.g. 2020-01:2026-11 or 2025-04 2025-07",
+    )
     r.add_argument("--hex-url", help=f"grid URL (default: the workspace's {DEFAULT_GRID})")
-    r.add_argument("--max-in-flight", type=int, default=6, help="jobs at once (1 = one after another)")
-    r.add_argument("--poll", type=int, default=30, help="seconds between status checks")
     r.add_argument("--out-dir", type=Path, help="default: benchmark_<UTC time>")
-    r.add_argument("--keep-tables", action="store_true", help="also save each month's GeoParquet table")
-    r.add_argument("--deploy", action="store_true", help="deploy the workflow first if it is missing")
+    running_options(r)
+
+    rs = sub.add_parser("resume", help="carry on an interrupted run from its jobs.json")
+    rs.add_argument("--jobs-file", type=Path, required=True)
+    running_options(rs)
 
     c = sub.add_parser("collect", help="summarise the jobs of an earlier run from its jobs.json")
     c.add_argument("--jobs-file", type=Path, required=True)
@@ -356,8 +531,11 @@ def parse_args(argv=None):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
+    )
     try:
         from dotenv import load_dotenv
 
@@ -372,7 +550,7 @@ def main(argv=None) -> int:
     files = WorkspaceFiles(args.workspace, os.getenv("EODH_API_KEY") or token, args.fetch)
 
     if args.command == "deploy":
-        ensure_deployed(ades, args.cwl_url, args.force)
+        ensure_deployed(ades, args.cwl_url, force=args.force)
         return 0
 
     if args.command == "show":
@@ -385,23 +563,34 @@ def main(argv=None) -> int:
         print(f"Map saved to {out}")
         return 0
 
-    if args.command == "run":
-        if args.deploy:
-            ensure_deployed(ades)
-        windows = parse_months(args.months)
-        out_dir = args.out_dir or Path(f"benchmark_{dt.datetime.now(dt.timezone.utc):%Y%m%dT%H%M%SZ}")
-        out_dir.mkdir(parents=True, exist_ok=True)
-        hex_url = args.hex_url or workspace_url(args.workspace, DEFAULT_GRID)
-        log.info(f"{len(windows)} months: {', '.join(w.label for w in windows)}; grid {hex_url}; output {out_dir}")
-        jobs = run_jobs(ades, windows, hex_url, args.max_in_flight, args.poll, out_dir / "jobs.json")
-    else:  # collect
+    if args.command == "collect":
+        record = JobRecord.load(args.jobs_file)
         out_dir = args.jobs_file.parent
-        jobs, windows = load_jobs(ades, args.jobs_file)
+        jobs = attach_jobs(ades, record)
         unfinished = [m for m, j in jobs.items() if j.status not in DONE]
         if unfinished:
             log.warning(f"Still running: {', '.join(unfinished)}. Their rows will show the current status.")
+    else:  # run or resume
+        if args.max_parallel < 1:
+            log.error("--max-parallel must be at least 1")
+            return 2
+        if not args.no_deploy:
+            ensure_deployed(ades)
+        if args.command == "run":
+            out_dir = args.out_dir or Path(f"benchmark_{dt.datetime.now(dt.timezone.utc):%Y%m%dT%H%M%SZ}")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            hex_url = args.hex_url or workspace_url(args.workspace, DEFAULT_GRID)
+            record = JobRecord(out_dir / "jobs.json", hex_url, parse_months(args.months))
+            record.save()
+            jobs = {}
+        else:
+            record = JobRecord.load(args.jobs_file)
+            out_dir = args.jobs_file.parent
+            jobs = attach_jobs(ades, record)
+        log.info(f"Grid {record.hex_url}; output {out_dir}")
+        jobs = run_jobs(ades, record, args.max_parallel, args.poll, jobs)
 
-    bench = summarise(jobs, windows, files, out_dir, args.keep_tables)
+    bench = summarise(jobs, record.windows, files, out_dir, args.keep_tables)
     report(bench, out_dir)
     return 0 if (bench.status == "successful").all() else 1
 
@@ -412,3 +601,6 @@ if __name__ == "__main__":
     except PermissionError as e:  # a rejected download key: say what to do, without a traceback
         log.error(e)
         sys.exit(2)
+    except KeyboardInterrupt:
+        log.warning("Interrupted. Jobs already submitted keep running on the Hub; carry on with `resume`.")
+        sys.exit(130)

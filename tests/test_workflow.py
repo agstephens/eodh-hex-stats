@@ -22,22 +22,33 @@ def _run(tmp_path, hex_file, **params):
 
 
 def _expected(hex_file, staged, input_item):
-    """Pixel-centre mean of synthetic B04 and NDVI per hexagon, computed independently of exactextract."""
+    """Pixel-centre means of every synthetic band, NDVI and NDII per hexagon, computed independently of exactextract."""
     with rasterio.open(staged / input_item["id"] / "cog.tif") as src:
-        red = src.read(3).astype("float64") / 10000
-        nir = src.read(7).astype("float64") / 10000
+        bands = {name: src.read(i + 1).astype("float64") / 10000 for i, name in enumerate(workflow.BANDS)}
         hexes = gpd.read_file(hex_file).to_crs(src.crs)
         tr, shape = src.transform, (src.height, src.width)
     with np.errstate(divide="ignore", invalid="ignore"):  # 0/0 in the synthetic nodata columns
-        nd = (nir - red) / (nir + red)
+        bands["NDVI"] = (bands["B08"] - bands["B04"]) / (bands["B08"] + bands["B04"])
+        bands["NDII"] = (bands["B08A"] - bands["B11"]) / (bands["B08A"] + bands["B11"])
     rows = []
     for ident, geom in zip(hexes.identifier, hexes.geometry):
         inside = ~geometry_mask([geom], shape, tr)
-        rows.append(dict(hex_id=ident, B04=red[inside].mean(), NDVI=nd[inside].mean()))
+        rows.append(dict(hex_id=ident, **{name: arr[inside].mean() for name, arr in bands.items()}))
     return pd.DataFrame(rows).set_index("hex_id")
 
 
 # ---------------------------------------------------------------- small functions
+def test_ndii_uses_nir_narrow_and_swir16():
+    nir08 = np.array([0.30, 0.10], dtype="float32")
+    swir16 = np.array([0.10, 0.30], dtype="float32")
+    assert workflow.ndii(nir08, swir16) == pytest.approx([0.5, -0.5])
+    assert workflow.INDICES["NDII"] == ("B08A", "B11")
+
+
+def test_all_ten_ard_bands_are_read(input_item):
+    assert workflow.band_indexes(input_item, workflow.BANDS) == list(range(1, 11))
+
+
 def test_ndvi_values_and_invalid():
     red = np.array([0.1, 0.0, np.nan], dtype="float32")
     nir = np.array([0.3, 0.0, 0.2], dtype="float32")
@@ -74,6 +85,14 @@ def test_clear_pass_statistics_match_pixels(tmp_path, hex_file, staged, input_it
     assert np.allclose(t.B04_mean, expected.loc[t.index, "B04"], atol=2e-4)
     assert np.allclose(t.NDVI_mean, expected.loc[t.index, "NDVI"], atol=2e-3)
     assert t.NDVI_mean.between(0.6, 0.75).all()  # red ~500, nir ~3000 (x 10000) -> NDVI ~0.7
+    assert np.allclose(t.NDII_mean, expected.loc[t.index, "NDII"], atol=2e-3)
+    assert t.NDII_mean.between(0.4, 0.55).all()  # nir08 ~3000, swir16 ~1000 (x 10000) -> NDII ~0.5
+    # Every band and both indices have all five statistics
+    stat_cols = [f"{b}_{s}" for b in workflow.ALL_BANDS for s in workflow.STATS]
+    assert len(stat_cols) == 60 and set(stat_cols) <= set(table.columns)
+    assert table[stat_cols].notna().all().all()
+    for band in workflow.BANDS:
+        assert np.allclose(t[f"{band}_mean"], expected.loc[t.index, band], atol=2e-4), band
     # A 50 m hexagon is ~65 pixels
     assert t.n_valid.between(55, 75).all()
     assert t.valid_frac.between(0.95, 1.0).all()

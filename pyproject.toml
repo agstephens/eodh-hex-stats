@@ -2,7 +2,7 @@
 name = "eodh-hex-stats"
 # The workflow's version. It must match `s:softwareVersion` and the `dockerPull` tag in cwl/workflow.cwl.
 # Change all three with `make bump VERSION=x.y.z`.
-version = "0.1.0"
+version = "0.2.0"
 description = "EODH workflow: per-hexagon Sentinel-2 ARD statistics with cloud-gap filling"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -34,6 +34,8 @@ dev = [
 line-length = 120
 target-version = "py313"
 src = ["src", "tests"]
+# Reference notebooks are not workflow code (and are not in the image)
+extend-exclude = ["notebooks"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]

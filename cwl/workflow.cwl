@@ -2,7 +2,7 @@ cwlVersion: v1.2
 $namespaces:
   s: https://schema.org/
 # Must equal the pyproject.toml version and the dockerPull tag. Change all three with `make bump VERSION=x.y.z`.
-s:softwareVersion: 0.1.0
+s:softwareVersion: 0.2.0
 schemas:
   - http://schema.org/version/9.0/schemaorg-current-http.rdf
 
@@ -12,7 +12,7 @@ $graph:
     id: hex-stats
     label: Hexagon statistics from Sentinel-2 ARD
     doc: >-
-      Per-hexagon statistics (mean, std, min, max, median) of Sentinel-2 ARD bands B02, B03, B04, B08 and NDVI
+      Per-hexagon statistics (mean, std, min, max, median) of all ten Sentinel-2 ARD bands, NDVI and NDII
       for a hexagon grid. Searches the EODH sentinel2_ard collection between the start and end dates, picks the
       pass with the least cloud over the hexagons, and fills cloudy hexagons from passes up to 30 days away.
       Writes a GeoParquet table (one row per hexagon, with the source date and a quality flag), run metadata,
@@ -69,7 +69,7 @@ $graph:
         networkAccess: true
     hints:
       DockerRequirement:
-        dockerPull: ghcr.io/agstephens/eodh-hex-stats:0.1.0
+        dockerPull: ghcr.io/agstephens/eodh-hex-stats:0.2.0
     baseCommand: ["python3", "/app/main.py"]
     inputs:
       hex_url:
