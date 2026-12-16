@@ -66,6 +66,25 @@ boto3.client("s3").upload_file("hexagons.gpkg", "workspaces-eodhp", f"{ws}/publi
 print(f"https://{ws}.eodatahub-workspaces.org.uk/files/workspaces-eodhp/public/hex-stats/hexagons.gpkg")
 ```
 
+## Benchmark many months from anywhere (e.g. JASMIN)
+
+`scripts/hex_stats_benchmark.py` runs one job per month on the Hub, keeps up to `--max-parallel` (default 10)
+running, and writes a report. See `python scripts/hex_stats_benchmark.py --help` for everything.
+
+```bash
+pip install -r scripts/requirements.txt          # in a virtual environment; credentials in .env (EODH_TOKEN, EODH_API_KEY)
+python scripts/hex_stats_benchmark.py run --months 2025-06:2025-07 --sample --dry-run   # what would run
+python scripts/hex_stats_benchmark.py run --months 2025-06:2025-07 --sample             # 2 jobs, 95 hexagons
+python scripts/hex_stats_benchmark.py run --months 2020-01:2026-11 --combine --data-dir /gws/<gws>/hex-stats
+python scripts/hex_stats_benchmark.py resume --jobs-file benchmark_<time>/jobs.json      # after an interruption
+```
+
+Each run folder holds `report.pdf` (what ran, total elapsed time, min/mean/median/max job run time, charts, a
+job timeline, every job, and every failure or problem), `benchmark.csv`, `outputs.csv` (every job's output
+URLs) and `jobs.json`. `--combine` streams all months' tables into one Parquet file (with a `month` column)
+plus `hexagons.parquet` for the geometry; above 500 MB it is only written to a `--data-dir` outside your home
+directory.
+
 ## Development
 
 Prerequisites: [uv](https://docs.astral.sh/uv/), and Docker with `buildx` for `make check-docker`.
