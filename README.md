@@ -24,14 +24,15 @@ template; [AGENTS.md](AGENTS.md) describes the conversion rules and checks.
 | `end_date` | no | `2025-08-31` | Last date to search (YYYY-MM-DD) |
 | `hex_id_col` | no | `identifier` | Column holding a unique id for each hexagon (row number if missing) |
 
-Fixed in `src/workflow.py`: bands B02, B03, B04, B08 + NDVI; statistics mean, std, min, max, median; quality `good` =
+Fixed in `src/workflow.py`: all ten ARD bands (B02, B03, B04, B05, B06, B07, B08, B8A, B11, B12), NDVI = (B08 − B04) / (B08 + B04)
+and NDII = (B8A − B11) / (B8A + B11); statistics mean, std, min, max, median for each; quality `good` =
 at least 80 % of the hexagon's area valid and at least 10 valid pixels; up to 3 passes within 30 days.
 
 ## Outputs (one item, id `hex-stats_<pass>`, e.g. `hex-stats_S2C_20250619_ORB137`)
 
 | Asset | File | Contents |
 |---|---|---|
-| `table` | `<item>.parquet` | GeoParquet, one row per hexagon: `hex_id`, geometry (input CRS), `acquisition`, `acq_date`, `quality` (`good` / `partial` / `no_data`), `valid_frac`, `n_valid`, and `<band>_<stat>` for B02, B03, B04, B08 (reflectance 0–1) and NDVI |
+| `table` | `<item>.parquet` | GeoParquet, one row per hexagon: `hex_id`, geometry (input CRS), `acquisition`, `acq_date`, `quality` (`good` / `partial` / `no_data`), `valid_frac`, `n_valid`, and `<band>_<stat>` (60 columns) for the ten bands (reflectance 0–1), NDVI and NDII, e.g. `B11_median`, `NDII_mean` |
 | `data` | `<item>_ndvi_mean.tif` | COG, float32, NaN nodata: each hexagon filled with its mean NDVI. The map viewer shows it stretched 0–1 with the `rdylgn` colour map |
 | `metadata` | `<item>_metadata.json` | Parameters, passes used (item ids, cloud %), quality rule and counts, per-pass log |
 

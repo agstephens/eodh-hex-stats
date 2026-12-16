@@ -7,7 +7,8 @@ Fetch mode. The job gives a URL to a hexagon grid and a date range. The workflow
 2. searches the EODH STAC API for `sentinel2_ard` items over the grid, groups the tiles of each
    satellite pass, and ranks the passes that cover the grid by cloud over the hexagons
    (measured from each item's `cloud` mask asset);
-3. computes coverage-weighted statistics for every hexagon with exactextract from the clearest pass;
+3. computes coverage-weighted statistics (mean, std, min, max, median) for every hexagon with exactextract
+   from the clearest pass, for all ten ARD bands plus NDVI (B08, B04) and NDII (B8A, B11);
 4. recomputes hexagons that are not `good` from the next-clearest passes within FILL_MAX_DAYS,
    keeping a new result only when it covers more of the hexagon (one date per hexagon, recorded);
 5. writes one GeoParquet file (one row per hexagon), run metadata, and a mean-NDVI COG with
@@ -50,8 +51,14 @@ MIN_COVERAGE = 0.98  # a pass (all its tiles together) must cover this share of 
 MAX_CLOUD_CHECKS = 25  # covering passes to measure cloud for (most recent first)
 CHECK_THREADS = 4  # parallel cloud-mask reads (network-bound)
 
-BANDS = ["B02", "B03", "B04", "B08"]  # B04 + B08 are needed for NDVI
-ALL_BANDS = BANDS + ["NDVI"]
+# Every band in the ARD `cog` asset (all resampled to 10 m in the ARD product)
+BANDS = ["B02", "B03", "B04", "B05", "B06", "B07", "B08", "B08A", "B11", "B12"]
+# Normalised-difference indices: name -> (first band, second band) for (a - b) / (a + b)
+INDICES = {
+    "NDVI": ("B08", "B04"),  # vegetation: NIR (broad, native 10 m) and red (native 10 m)
+    "NDII": ("B08A", "B11"),  # vegetation water: NIR narrow and SWIR 1.6 um, both native 20 m
+}
+ALL_BANDS = BANDS + list(INDICES)
 STATS = ["mean", "std", "min", "max", "median"]
 DEFAULT_BAND_ORDER = ["B02", "B03", "B04", "B05", "B06", "B07", "B08", "B08a", "B11", "B12"]
 
@@ -224,15 +231,24 @@ def band_indexes(item, bands):
     return [lookup[b.upper()] for b in bands]
 
 
-def ndvi(red: np.ndarray, nir: np.ndarray) -> np.ndarray:
+def normalised_difference(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """(a - b) / (a + b), with NaN wherever it is undefined."""
     with np.errstate(divide="ignore", invalid="ignore"):
-        v = (nir - red) / (nir + red)
+        v = (a - b) / (a + b)
     v[~np.isfinite(v)] = np.nan
     return v
 
 
+def ndvi(red: np.ndarray, nir: np.ndarray) -> np.ndarray:
+    return normalised_difference(nir, red)
+
+
+def ndii(nir08: np.ndarray, swir16: np.ndarray) -> np.ndarray:
+    return normalised_difference(nir08, swir16)
+
+
 def load_layers(items, gdf_r, crs):
-    """Bands + cloud mask over `gdf_r`'s extent -> reflectance/NDVI layers (NaN = invalid) and the grid."""
+    """Bands + cloud mask over `gdf_r`'s extent -> reflectance and index layers (NaN = invalid) and the grid."""
     tr, w, h = target_grid(gdf_r.total_bounds)
     cogs = [f["assets"]["cog"]["href"] for f in items]
     clouds = [f["assets"]["cloud"]["href"] for f in items if "cloud" in f["assets"]]
@@ -242,7 +258,8 @@ def load_layers(items, gdf_r, crs):
     refl = raw / (10000.0 if np.nanmax(raw) > 1.5 else 1.0)  # ARD reflectance is stored x 10000
     refl[:, cloud] = np.nan
     layers = {b: np.ascontiguousarray(refl[i]) for i, b in enumerate(BANDS)}
-    layers["NDVI"] = ndvi(layers["B04"], layers["B08"])
+    for name, (a, b) in INDICES.items():
+        layers[name] = normalised_difference(layers[a], layers[b])
     return layers, tr
 
 
@@ -258,7 +275,7 @@ def hex_stats(gdf_r, layers, tr, crs) -> pd.DataFrame:
     ops = ["count"] + [{"std": "stdev"}.get(s, s) for s in STATS]
     df = exact_extract(srcs, gdf_r[["hex_id", "geometry"]], ops, include_cols=["hex_id"], output="pandas")
     df.columns = [c.replace("_stdev", "_std") for c in df.columns]
-    df = df.rename(columns={"NDVI_count": "n_valid"}).drop(columns=[f"{b}_count" for b in BANDS])
+    df = df.rename(columns={"NDVI_count": "n_valid"}).drop(columns=[f"{b}_count" for b in ALL_BANDS if b != "NDVI"])
     stat_cols = [c for c in df.columns if c not in ("hex_id", "n_valid")]
     df.loc[df.n_valid == 0, stat_cols] = np.nan
     return df
@@ -388,6 +405,7 @@ def run(inputs: WorkflowInputs, output_dir: Path) -> OutputSpec:
         engine="exactextract (coverage-weighted)",
         hexagons=len(hexes),
         bands=ALL_BANDS,
+        indices={name: f"({a} - {b}) / ({a} + {b})" for name, (a, b) in INDICES.items()},
         stats=STATS,
         passes=[
             dict(
@@ -401,7 +419,7 @@ def run(inputs: WorkflowInputs, output_dir: Path) -> OutputSpec:
         quality_rule=dict(min_valid_frac=MIN_VALID_FRAC, min_valid_pixels=MIN_VALID_PIXELS),
         quality_counts=quality_counts,
         pass_log=log,
-        units="reflectance 0-1; NDVI -1..1; n_valid = valid pixels (coverage-weighted)",
+        units="reflectance 0-1; NDVI and NDII -1..1; n_valid = valid pixels (coverage-weighted)",
     )
     meta_path = output_dir / f"{item_id}_metadata.json"
     meta_path.write_text(json.dumps(meta, indent=2, default=str))
@@ -411,11 +429,12 @@ def run(inputs: WorkflowInputs, output_dir: Path) -> OutputSpec:
             id="hex-stats",
             title="Hexagon statistics (Sentinel-2 ARD)",
             description=(
-                "Per-hexagon statistics (mean, std, min, max, median) of Sentinel-2 ARD bands B02, B03, B04, B08 "
-                "and NDVI from the clearest pass over the grid, with cloudy hexagons filled from nearby passes. "
+                "Per-hexagon statistics (mean, std, min, max, median) of all ten Sentinel-2 ARD bands, NDVI "
+                "(B08, B04) and NDII (B8A, B11) from the clearest pass over the grid, with cloudy hexagons filled "
+                "from nearby passes. "
                 "The table is a GeoParquet asset; the map shows mean NDVI per hexagon."
             ),
-            keywords=["sentinel-2", "ndvi", "zonal statistics", "hexagons"],
+            keywords=["sentinel-2", "ndvi", "ndii", "zonal statistics", "hexagons"],
             renders=RENDERS,
         ),
         items=[
