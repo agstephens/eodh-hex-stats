@@ -80,6 +80,20 @@ python scripts/hex_stats_benchmark.py resume --jobs-file benchmark_<time>/jobs.j
 python scripts/hex_stats_benchmark.py balance                                           # credits now, usage today
 ```
 
+**Load test.** `--max-parallel all` submits every month at once. The report gains a page showing how many jobs
+were running and waiting through the run, and the wait from submission to start. Failed jobs' logs are
+downloaded to `failed_logs/`, and the report gives each failure's cause (no pass in the catalogue, a network
+error reading from CEDA, a failure before the workflow code ran, ...).
+
+**Grids.** `--grid crome` (default, 23,890 hexagons, Windsor–Heathrow–Staines), `--grid chilterns` (24,990
+hexagons, Wendover and the Vale of Aylesbury) or `--sample`. `scripts/make_hex_grid.py` makes others: 50 m
+hexagons in British National Grid, saved in WGS84 with an `identifier` column. The Chilterns grid:
+
+```bash
+python scripts/make_hex_grid.py --origin 481000 200000 --cols 170 --rows 147 --prefix CHIL \
+    --out chilterns_hexagons.gpkg
+```
+
 Each run folder holds `report.pdf` (what ran, total elapsed time, min/mean/median/max job run time, charts, a
 job timeline, every job, and every failure or problem), `benchmark.csv`, `outputs.csv` (every job's output
 URLs) and `jobs.json`. `--combine` streams all months' tables into one Parquet file (with a `month` column)

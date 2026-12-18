@@ -23,6 +23,7 @@ The full benchmark
   python hex_stats_benchmark.py run --months 2020-01:2026-11
   python hex_stats_benchmark.py run --months 2020-01:2026-11 --combine --data-dir /gws/<your-gws>/hex-stats
   python hex_stats_benchmark.py resume --jobs-file benchmark_20261216T120000Z/jobs.json
+  python hex_stats_benchmark.py run --months 2020-01:2026-11 --grid chilterns --max-parallel all  # load test
   python hex_stats_benchmark.py collect --jobs-file benchmark_20261216T120000Z/jobs.json --combine \
       --data-dir /work/scratch-pw3/$USER/hex-stats
 
@@ -35,6 +36,8 @@ What a run writes (in benchmark_<UTC time>/, or --out-dir)
   report.pdf     the benchmark report: totals and duration statistics, credits used, failures and problems,
                  charts, a job timeline, and every job
   accounting.csv credits and quantity used per SKU (compute, storage, data transfer) between the readings
+  failed_logs/   each failed job's logs from the Hub (main.log, calrissian-traceback.log); the report and
+                 benchmark.csv give each failure's cause and last error line from them
   With --combine: one Parquet file of all months' statistics (a `month` column, no geometry) and
   hexagons.parquet (GeoParquet, one row per hexagon) to join on hex_id. A combined file estimated at
   up to 500 MB is written to --data-dir if given, else the current directory; above 500 MB it is only
@@ -46,6 +49,13 @@ after the last job finished, because the Hub's ledger takes about 10 minutes to 
 again. The report gives the fall in balance and the usage per SKU between the two readings. These are
 for the whole workspace, so anything else running in it meanwhile is counted too. If the wait is
 interrupted, `collect` takes the second reading.
+
+Grids: --grid crome (the default: 23,890 hexagons, Windsor-Heathrow-Staines), --grid chilterns (24,990
+hexagons, Wendover and the Vale of Aylesbury), --sample (95 hexagons), or --hex-url with any URL or a path
+in the workspace's files. scripts/make_hex_grid.py makes new grids.
+
+Load: --max-parallel all submits every month straight away, to see how the workflow runner (ADES) copes.
+The report then shows how many jobs were running and waiting through the run, and how long each waited.
 
 `run` and `resume` first make sure the Hub has hex-stats at WORKFLOW_VERSION, deploying or updating it
 if needed (skip with --no-deploy). Long runs: start them inside `screen` or `tmux`, or with `nohup`, so
@@ -71,6 +81,7 @@ import io
 import json
 import logging
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -88,6 +99,7 @@ import pandas as pd  # noqa: E402
 import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 import requests  # noqa: E402
+import requests.adapters  # noqa: E402
 from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 
 log = logging.getLogger("hex-stats")
@@ -101,6 +113,12 @@ BUCKET = "workspaces-eodhp"
 DEFAULT_WORKSPACE = "ag-ncas-ws1"
 DEFAULT_GRID = "public/hex-stats/T2AT_CROME2020_WGS84.gpkg"
 SAMPLE_GRID = "public/hex-stats/check_hexagons.gpkg"  # 95 hexagons near Staines, for quick test runs
+GRIDS = {  # --grid NAME: grids in the workspace's public/hex-stats folder
+    "crome": DEFAULT_GRID,  # 23,890 hexagons, Windsor-Heathrow-Staines
+    "chilterns": "public/hex-stats/chilterns_hexagons.gpkg",  # 24,990 hexagons, Wendover/Vale of Aylesbury
+    "sample": SAMPLE_GRID,
+}
+HTTP_TIMEOUT = (30, 120)  # seconds to connect, and to wait for a response, on every call to the Hub's API
 DEFAULT_MAX_PARALLEL = 10  # ADES jobs running at once
 DEFAULT_LEDGER_WAIT = 15  # minutes after the last job finishes before reading the credits used
 LOCAL_LIMIT_MB = 500  # a combined file estimated above this needs a --data-dir outside the home directory
@@ -132,7 +150,41 @@ def connect(workspace: str, token: str):
     import pyeodh
 
     client = pyeodh.Client(base_url=HUB_URL, username=workspace, token=token)
+    # pyeodh sets no timeout, so one stalled call could hold up every job (it did, for 11 min, once).
+    adapter = TimeoutAdapter(max_retries=0)
+    client._session.mount("https://", adapter)
+    client._session.mount("http://", adapter)
     return client.get_ades()
+
+
+class TimeoutAdapter(requests.adapters.HTTPAdapter):
+    """An HTTP adapter that applies HTTP_TIMEOUT to any request that doesn't set its own."""
+
+    def send(self, request, **kwargs):
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = HTTP_TIMEOUT
+        return super().send(request, **kwargs)
+
+
+def parallel_arg(text: str) -> int:
+    """--max-parallel: a number of jobs, or 'all' (stored as 0) to submit every month at once."""
+    if text.lower() == "all":
+        return 0
+    n = int(text)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be at least 1, or 'all'")
+    return n
+
+
+def fmt_parallel(n: int) -> str:
+    return "all at once" if n == 0 else f"up to {n} at once"
+
+
+def grid_url(workspace: str, hex_url: str | None, grid: str | None, sample: bool) -> str:
+    """The grid's URL from --hex-url (a URL, or a path in the workspace's files), --grid or --sample."""
+    if hex_url:
+        return hex_url if hex_url.startswith(("http://", "https://")) else workspace_url(workspace, hex_url)
+    return workspace_url(workspace, GRIDS["sample" if sample else (grid or "crome")])
 
 
 def ensure_deployed(ades, cwl_url: str = CWL_URL, version: str = WORKFLOW_VERSION, force: bool = False) -> None:
@@ -269,15 +321,16 @@ def run_jobs(ades, record: JobRecord, poll_s: int, jobs: dict | None = None) -> 
     """
     jobs = dict(jobs or {})
     queue = record.pending()
+    limit = record.max_parallel or len(record.windows)  # 0 = every month at once
     attempts: dict[str, int] = {}
     started = time.monotonic()
     log.info(
         f"{len(record.windows)} months: {len(jobs)} already submitted, {len(queue)} to submit; "
-        f"up to {record.max_parallel} at once"
+        f"{fmt_parallel(record.max_parallel)}"
     )
     while True:
         running = [m for m, j in jobs.items() if j.status not in DONE]
-        while queue and len(running) < record.max_parallel:
+        while queue and len(running) < limit:
             w = queue.pop(0)
             try:
                 job = submit(ades, record.hex_url, w.start, w.end)
@@ -664,6 +717,72 @@ def summarise(
     return pd.DataFrame(rows).set_index("month")
 
 
+# ---------------------------------------------------------------------------------------------- failures
+# (pattern in the job's logs, cause shown in the report), checked in order
+FAILURE_CAUSES = [
+    ("pass between", "no pass in the catalogue covers the grid"),
+    ("MemoryError", "out of memory"),
+    ("OOMKilled", "out of memory"),
+    ("CURL error", "network error reading the data from CEDA"),
+    ("HTTP response code", "network error reading the data from CEDA"),
+    ("TIFFReadEncodedTile", "network error reading the data from CEDA"),
+    ("Read failed", "network error reading the data from CEDA"),
+    ("Workflow failed", "error in the workflow code"),
+]
+NO_LOG_CAUSE = "no tool log: the job failed before the workflow code ran (Hub side)"
+
+
+def classify_failure(text: str) -> tuple[str, str]:
+    """(cause, last error line) from a failed job's logs."""
+    if not text.strip():
+        return NO_LOG_CAUSE, ""
+    cause = next((c for pattern, c in FAILURE_CAUSES if pattern in text), "other (see the logs)")
+    errors = [ln.strip() for ln in text.splitlines() if "Error" in ln or "error" in ln]
+    last = errors[-1] if errors else text.strip().splitlines()[-1].strip()
+    return cause, re.sub(r"^\S+Z - main-pod-\w+ - ", "", last)[:300]
+
+
+def diagnose_failures(jobs: dict, bench: pd.DataFrame, out_dir: Path, tokens: list[str]) -> pd.DataFrame:
+    """Download each failed job's logs (main.log, calrissian-traceback.log) to failed_logs/ and add each one's
+    `cause` and last `error` line to the table. Logs already downloaded are read from disk."""
+    failed = [m for m in bench.index if bench.at[m, "status"] in ("failed", "dismissed") and m in jobs]
+    if not failed:
+        return bench
+    log_dir = out_dir / "failed_logs"
+    log_dir.mkdir(exist_ok=True)
+    bench = bench.copy()
+    for col in ("cause", "error", "log_files"):
+        if col not in bench:
+            bench[col] = ""
+    for m in failed:
+        texts, names = [], []
+        for link in getattr(jobs[m], "links", []) or []:
+            name = link.href.rsplit("/", 1)[-1]
+            if not name.endswith(".log"):
+                continue
+            path = log_dir / f"{m}_{name}"
+            if not path.exists():
+                for token in tokens:
+                    try:
+                        r = requests.get(link.href, headers={"Authorization": f"Bearer {token}"}, timeout=60)
+                    except requests.RequestException as e:
+                        log.warning(f"{m}: could not download {name}: {e}")
+                        break
+                    if r.status_code in (401, 403):
+                        continue
+                    if r.ok:
+                        path.write_text(r.text)
+                    break
+            if path.exists():
+                texts.append(path.read_text())
+                names.append(path.name)
+        cause, error = classify_failure("\n".join(texts))
+        bench.loc[m, ["cause", "error", "log_files"]] = [cause, error, ", ".join(names)]
+    counts = bench.loc[failed, "cause"].value_counts()
+    log.info("Failures by cause: " + "; ".join(f"{c}: {n}" for c, n in counts.items()) + f" (logs in {log_dir})")
+    return bench
+
+
 # ---------------------------------------------------------------------------------------------- plots
 def style(axes, labels):
     """Month labels on every axis; with many months, label only January and July so they stay readable."""
@@ -764,6 +883,47 @@ def timeline_figure(bench: pd.DataFrame):
     return fig
 
 
+def load_figure(bench: pd.DataFrame, max_parallel: int):
+    """How many jobs were waiting to start, and running, through the run: how the ADES coped."""
+    if not {"submitted", "started", "finished"} <= set(bench.columns):
+        return None
+    t = bench.dropna(subset=["submitted"])
+    if t.empty:
+        return None
+    sub, sta, fin = (pd.to_datetime(t[c], utc=True) for c in ("submitted", "started", "finished"))
+    t0 = sub.min()
+    end = max(x for x in [fin.max(), sta.max(), sub.max()] if pd.notna(x))
+    grid = pd.date_range(t0, end, periods=600)
+    mins = (grid - t0).total_seconds() / 60
+    g = grid.values[:, None]
+    started = sta.fillna(fin).values[None, :]  # a job that never reported a start waited until it finished
+    finished = fin.values[None, :]
+    waiting = ((sub.values[None, :] <= g) & ~(started <= g)).sum(axis=1)
+    running = ((started <= g) & ~(finished <= g)).sum(axis=1)
+
+    fig, ax = plt.subplots(figsize=(11.7, 8.3))
+    fig.subplots_adjust(left=0.08, right=0.95, top=0.86, bottom=0.12)
+    ax.step(mins, running, where="post", color="#257de0", linewidth=2, label="running")
+    ax.step(mins, waiting, where="post", color="#8a8a8a", linewidth=2, label="submitted, waiting to start")
+    ax.legend(frameon=False, loc="upper right", fontsize=10)
+    if max_parallel:
+        ax.axhline(max_parallel, color="#0E2433", linestyle=":", linewidth=1)
+        ax.text(mins[0], max_parallel, f" limit set by --max-parallel ({max_parallel})", va="bottom", fontsize=8)
+    ax.set_xlabel("minutes since the first submission")
+    ax.set_ylabel("jobs")
+    ax.set_ylim(0, max(int(running.max()), int(waiting.max()), max_parallel) * 1.1 + 1)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.grid(axis="y", color="#e6e6e6", linewidth=0.8)
+    ax.set_axisbelow(True)
+    wait = (sta - sub).dt.total_seconds().dropna() / 60
+    sub_title = f"most running at once: {int(running.max())}"
+    if len(wait):
+        sub_title += f"; wait to start: median {wait.median():.1f} min, max {wait.max():.1f} min"
+    fig.suptitle("Load on the workflow runner (ADES)", x=0.08, ha="left", fontsize=14, weight="bold", color="#0E2433")
+    fig.text(0.08, 0.89, sub_title, fontsize=10, color="#10222E")
+    return fig
+
+
 def peak_concurrency(bench: pd.DataFrame) -> int:
     """Most jobs running at the same time, from their start and finish times."""
     if "started" not in bench.columns:
@@ -831,7 +991,16 @@ def headline(bench: pd.DataFrame) -> dict:
     fin = pd.to_datetime(bench["finished"], utc=True) if "finished" in bench else pd.Series(dtype="datetime64[ns]")
     have_times = sub.notna().any() and fin.notna().any()
     d = bench.run_s[ok].dropna() if "run_s" in bench else pd.Series(dtype=float)
+    wait = pd.Series(dtype=float)
+    if "started" in bench:
+        wait = (pd.to_datetime(bench.started, utc=True) - sub).dt.total_seconds().dropna()
+    causes = bench["cause"].replace("", np.nan).dropna().value_counts() if "cause" in bench else pd.Series()
     return dict(
+        wait_min=wait.min() if len(wait) else np.nan,
+        wait_mean=wait.mean() if len(wait) else np.nan,
+        wait_median=wait.median() if len(wait) else np.nan,
+        wait_max=wait.max() if len(wait) else np.nan,
+        causes=causes,
         months=len(bench),
         successful=int(ok.sum()),
         failed=int(bench.status.isin(["failed", "dismissed"]).sum()),
@@ -1046,7 +1215,7 @@ def build_report(bench: pd.DataFrame, record: JobRecord, out_dir: Path) -> Path:
     overview = (
         [f"Workflow: hex-stats {WORKFLOW_VERSION} on the EODH workflow runner (ADES)"]
         + wrap(f"Grid: {record.hex_url}" + (" (95-hexagon sample)" if record.sample else ""))
-        + [f"Months: {months} ({h['months']} monthly jobs), up to {record.max_parallel} running at once"]
+        + [f"Months: {months} ({h['months']} monthly jobs), {fmt_parallel(record.max_parallel)}"]
         + wrap(f"Run folder: {out_dir.resolve()}")
     )
     outcome = [
@@ -1055,6 +1224,9 @@ def build_report(bench: pd.DataFrame, record: JobRecord, out_dir: Path) -> Path:
         f"Succeeded but results unreadable: {h['unreadable']}",
         f"Not submitted: {h['not_submitted']}",
     ] + ([f"Still running when this report was made: {h['running']}"] if h["running"] else [])
+    if len(h["causes"]):
+        outcome.append("Failures by cause (from each failed job's logs, saved in failed_logs/):")
+        outcome += [f"    {c}: {n}" for c, n in h["causes"].items()]
     first = f"{h['first_submitted']:%Y-%m-%d %H:%M:%S} UTC" if h["first_submitted"] is not None else "n/a"
     last = f"{h['last_finished']:%Y-%m-%d %H:%M:%S} UTC" if h["last_finished"] is not None else "n/a"
     timing = [
@@ -1062,6 +1234,9 @@ def build_report(bench: pd.DataFrame, record: JobRecord, out_dir: Path) -> Path:
         f"First submitted {first}; last finished {last}",
         f"Job run time (successful jobs): min {fmt_duration(h['dur_min'])}, mean {fmt_duration(h['dur_mean'])}, "
         f"median {fmt_duration(h['dur_median'])}, max {fmt_duration(h['dur_max'])}",
+        f"Wait from submission to start (all jobs): min {fmt_duration(h['wait_min'])}, "
+        f"mean {fmt_duration(h['wait_mean'])}, median {fmt_duration(h['wait_median'])}, "
+        f"max {fmt_duration(h['wait_max'])}",
         f"Sum of job run times: {fmt_duration(h['dur_sum'])}; most jobs running at once: {h['peak']}",
     ]
     if h["hexagon_months"] and np.isfinite(h["elapsed_s"]) and h["elapsed_s"] > 0:
@@ -1093,7 +1268,12 @@ def build_report(bench: pd.DataFrame, record: JobRecord, out_dir: Path) -> Path:
     problems = []
     for m, r in bench[bench.status != "successful"].iterrows():
         msg = str(r.get("message") or "").strip()
-        problems += wrap(f"{m}: {r.status}" + (f" ({msg[:200]})" if msg and msg != "nan" else ""))
+        cause = str(r.get("cause") or "").strip()
+        if cause and cause != "nan":  # the logs say more than the Hub's generic message
+            error = str(r.get("error") or "").strip()
+            problems += wrap(f"{m}: {r.status}: {cause}" + (f". {error}" if error and error != "nan" else ""))
+        else:
+            problems += wrap(f"{m}: {r.status}" + (f" ({msg[:200]})" if msg and msg != "nan" else ""))
     for p in record.problems:
         when = (p.get("time") or "")[:19].replace("T", " ")
         problems += wrap(f"{when}  {p.get('month') or 'run'}: {p['problem'][:200]}")
@@ -1117,7 +1297,12 @@ def build_report(bench: pd.DataFrame, record: JobRecord, out_dir: Path) -> Path:
             ],
             foot,
         )
-        figures = [benchmark_figure(bench), timeline_figure(bench), credits_figure(record)]
+        figures = [
+            benchmark_figure(bench),
+            load_figure(bench, record.max_parallel),
+            timeline_figure(bench),
+            credits_figure(record),
+        ]
         for fig in [f for f in figures if f is not None]:
             fig.text(0.01, 0.005, foot, fontsize=7.5, color="#666")
             pdf.savefig(fig)
@@ -1181,6 +1366,10 @@ def report(bench: pd.DataFrame, record: JobRecord, out_dir: Path) -> None:
             f"Credits used: {fmt_credits(cu['used'])} (balance {fmt_credits(cu['before'])} -> "
             f"{fmt_credits(cu['after'])}); by SKU in accounting.csv."
         )
+    if len(h["causes"]):
+        print(
+            "Failures by cause: " + "; ".join(f"{c}: {n}" for c, n in h["causes"].items()) + " (logs in failed_logs/)"
+        )
     extra = ", accounting.csv" if cu is not None else ""
     print(f"Report: {pdf}. Also in {out_dir}/: benchmark.csv, outputs.csv, benchmark.png{extra}, jobs.json")
 
@@ -1219,8 +1408,9 @@ def parse_args(argv=None):
             "--max-parallel",
             "--max-in-flight",
             dest="max_parallel",
-            type=int,
-            help=f"ADES jobs running at once (default {DEFAULT_MAX_PARALLEL}; 1 = one after another)",
+            type=parallel_arg,
+            help=f"ADES jobs running at once (default {DEFAULT_MAX_PARALLEL}; 1 = one after another; "
+            "'all' = submit every month straight away)",
         )
         parser.add_argument("--poll", type=int, default=30, help="seconds between status checks")
         parser.add_argument(
@@ -1249,7 +1439,16 @@ def parse_args(argv=None):
         help="months or ranges, e.g. 2020-01:2026-11 or 2025-04 2025-07",
     )
     grid = r.add_mutually_exclusive_group()
-    grid.add_argument("--hex-url", help=f"grid URL (default: the workspace's {DEFAULT_GRID})")
+    grid.add_argument(
+        "--hex-url", help="grid URL, or a path in the workspace's files (e.g. public/hex-stats/my_grid.gpkg)"
+    )
+    grid.add_argument(
+        "--grid",
+        choices=list(GRIDS),
+        help="a named grid in the workspace's public/hex-stats folder (default crome: "
+        + "; ".join(f"{k}={v.rsplit('/', 1)[1]}" for k, v in GRIDS.items())
+        + ")",
+    )
     grid.add_argument(
         "--sample", action="store_true", help=f"use the 95-hexagon test grid ({SAMPLE_GRID}) for a quick, cheap run"
     )
@@ -1301,7 +1500,7 @@ def show_balance(acct: Accounting | None, days: float) -> int:
 
 def dry_run(windows: list[Window], hex_url: str, max_parallel: int) -> int:
     print(f"Would run hex-stats {WORKFLOW_VERSION} on {hex_url}")
-    print(f"{len(windows)} monthly jobs, up to {max_parallel} at once:")
+    print(f"{len(windows)} monthly jobs, {fmt_parallel(max_parallel)}:")
     for w in windows:
         print(f"  {w.label}  start_date={w.start}  end_date={w.end}")
     print("Nothing was deployed or submitted (--dry-run).")
@@ -1323,9 +1522,9 @@ def main(argv=None) -> int:
         pass
 
     if args.command == "run":
-        hex_url = args.hex_url or workspace_url(args.workspace, SAMPLE_GRID if args.sample else DEFAULT_GRID)
+        hex_url = grid_url(args.workspace, args.hex_url, args.grid, args.sample)
         windows = parse_months(args.months)
-        max_parallel = args.max_parallel or DEFAULT_MAX_PARALLEL
+        max_parallel = DEFAULT_MAX_PARALLEL if args.max_parallel is None else args.max_parallel
         if args.dry_run:
             return dry_run(windows, hex_url, max_parallel)
 
@@ -1370,11 +1569,8 @@ def main(argv=None) -> int:
         else:
             record = JobRecord.load(args.jobs_file)
             out_dir = args.jobs_file.parent
-            if args.max_parallel:
+            if args.max_parallel is not None:
                 record.max_parallel = args.max_parallel
-        if record.max_parallel < 1:
-            log.error("--max-parallel must be at least 1")
-            return 2
         record.save()
         if not args.no_deploy:
             ensure_deployed(ades)
@@ -1396,6 +1592,7 @@ def main(argv=None) -> int:
         combine=args.combine,
         data_dir=args.data_dir,
     )
+    bench = diagnose_failures(jobs, bench, out_dir, [token, os.getenv("EODH_API_KEY")])
     # The credits used: read again once the ledger has caught up (results are read meanwhile, above)
     acc = record.accounting
     if acct is not None and acc.get("before") and (not acc.get("after") or getattr(args, "recheck_credits", False)):
